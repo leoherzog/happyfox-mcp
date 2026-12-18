@@ -6,8 +6,9 @@ node_modules/
 .wrangler-logs/
 .miniflare/
 
-# Test coverage
+# Test coverage and Vitest artifacts
 coverage/
+.vitest/
 
 # Environment / secrets
 .env
