@@ -22,6 +22,7 @@ import {
   type DiscoverResult,
   type ListToolsResult,
   type ListResourcesResult,
+  type ListResourceTemplatesResult,
   type ReadResourceResult,
   type CallToolResult,
 } from '../types';
@@ -75,6 +76,9 @@ export class MCPServer {
 
         case 'resources/list':
           return await this.handleResourcesList(request);
+
+        case 'resources/templates/list':
+          return this.handleResourceTemplatesList(request);
 
         case 'resources/read':
           return await this.handleResourceRead(request);
@@ -208,13 +212,18 @@ export class MCPServer {
       );
 
       // tools/call results are NOT cacheable: no ttlMs, no cacheScope.
+      // A JSON result is also returned as structuredContent, beside the serialized text block the
+      // spec asks servers to keep. No tool declares an outputSchema, so the value is whatever
+      // HappyFox sent. A plain string result has no structure to add.
+      const structured = typeof result !== 'string';
       return this.success<CallToolResult>(request, {
         content: [
           {
             type: 'text',
-            text: typeof result === 'string' ? result : JSON.stringify(result, null, 2)
+            text: structured ? JSON.stringify(result, null, 2) : result
           }
-        ]
+        ],
+        ...(structured && { structuredContent: result })
       });
     } catch (error) {
       if (isTransportError(error)) {
@@ -273,6 +282,21 @@ export class MCPServer {
       // Per-HappyFox-account data: private on every page.
       ttlMs: CACHE_TTL_MS_STANDARD,
       cacheScope: 'private'
+    });
+  }
+
+  /**
+   * This server has no templated resources: every resource is a fixed URI, already in
+   * resources/list. The empty list is the same for every caller, hence cacheScope "public".
+   */
+  private handleResourceTemplatesList(request: MCPRequest): MCPResponse {
+    // An empty list has one page and never a nextCursor, but the cursor is still validated.
+    const { page } = this.paginate<never>([], request.params.cursor);
+
+    return this.success<ListResourceTemplatesResult>(request, {
+      resourceTemplates: page,
+      ttlMs: CACHE_TTL_MS_DISCOVER,
+      cacheScope: 'public'
     });
   }
 

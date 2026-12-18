@@ -56,7 +56,8 @@ MCP Client → Workers Cache → Cloudflare Worker → Origin Guard → OAuth Va
 - **Styling**: the home, consent and error pages load femto 3 with exactly `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3/dist/femto.min.css">` (no `integrity` attribute) and follow the system color scheme (`<meta name="color-scheme" content="light dark">`, no `data-theme`). Each page sets `:root { --femto-font-size: 100%; }` in its own `<style>` after the link, and every color in a page's own rules comes from a `--femto-*` token or `light-dark()`. femto colors `p`, `ul`, `ol`, `dl`, `table`, `pre`, `blockquote` and `address` with `--femto-color` directly, so a muted color must target that element, as `.security-note p` and the home page's `<p class="muted">` do, not its parent
 - **Consent pages** (`src/oauth/views/consent.ts`): `renderConsentPage` and `renderErrorPage`, the `/authorize` error page. The consent error box is `<div role="alert">` (ARIA in HTML does not allow `role="alert"` on `<article>`), styled as a card by `[role=alert] { margin-bottom: var(--femto-block-spacing-vertical); padding: var(--femto-block-spacing-vertical) var(--femto-block-spacing-horizontal); border-radius: var(--femto-border-radius); background-color: var(--femto-del-color); color: var(--femto-background-color); }`. Fields follow femto's helper pattern: `<label for>`, then the input with an id (`account-name`, `api-host`, `api-key`, `auth-code`, `staff-email`), then its `<small id="…-helper">`, where it has one, directly after. The live staff check writes to a static `<div id="email-status" role="status">`, which has `aria-busy="true"` while `/api/validate-staff` runs and is colored `var(--femto-ins-color)` or `var(--femto-del-color)`. `ConsentPageData` is `Pick<ConsentDescription, 'clientName' | 'clientDomain' | 'redirectHost' | 'redirectIsLoopback'>` plus the scopes, error, CSRF token and form data
 - **Tool Registry** (`src/mcp/tools/registry.ts`): Registers 43 tools from six modules (tickets, contacts, assets, reports, knowledge base, ticket field choices); enforces scopes, applies the tool call rate limit (see Rate Limiting Strategy), injects the acting staff id, and turns a HappyFox 401 into `CredentialsRejectedError`
-- **Resource Registry** (`src/mcp/resources/registry.ts`): Serves 12 resources, one `SOURCES` entry each; checks the documented response shape before caching
+- **Tool annotations** (`src/mcp/tools/annotations.ts`): `READ_ONLY` and `writes({ destructive, idempotent, openWorld })`, the only two ways a tool states its behaviour hints (see Tool Titles and Annotations)
+- **Resource Registry** (`src/mcp/resources/registry.ts`): Serves 12 resources, one `SOURCES` entry each, with a `name` and a human-readable `title`; checks the documented response shape before caching
 - **HappyFox Client** (`src/happyfox/client.ts`): Sends JSON with Basic auth to `https://{apiHostFor(auth)}/api/1.1/json`, never follows redirects, and turns every failure into a `HappyFoxAPIError` (see HappyFox Error Handling and Rate Limiting). `new HappyFoxClient(auth, { maxRetries })` throws `INVALID_ACCOUNT` (400) for an invalid region, account name or custom host. Query values may be arrays, sent as repeated `key=value` pairs; `undefined` and `null` are skipped, and no `?` is appended when nothing remains
 - **Errors** (`src/happyfox/errors.ts`): `HappyFoxAPIError` (re-exported from `client.ts`), `reportsError()`, which decides whether an `error` value reports a failure, and `formatErrorBody()`, which renders every documented error body as `field: message` joined by `; `, with nested keys dotted (`custom_fields.1`) and bulk failures prefixed `item N:` (1-based) unless the caller passes its own label, as the bulk endpoints do
 - **Path ids** (`src/happyfox/paths.ts`): `idSegment()`, `contactSegment()` and `assertSafePath()` (see Path Ids)
@@ -349,11 +350,12 @@ A request whose token lacks the scope for the operation gets **HTTP 403** with a
 | `tools/list` | Filtered by the caller's granted scopes; sorted by name; paginated |
 | `tools/call` | Requires `Mcp-Name` matching `params.name`. A tool outside the token's scopes is HTTP 403 + challenge |
 | `resources/list` | Paginated. Filtered by the caller's granted scopes: without `happyfox:read` the list is empty, never an error |
+| `resources/templates/list` | Always `resourceTemplates: []`: every resource is a fixed URI, already in `resources/list`. Requires no scope; validates `cursor` like the other lists |
 | `resources/read` | Requires `Mcp-Name` matching `params.uri`. Without `happyfox:read` it is HTTP 403 + challenge |
 
-Anything else - `initialize`, `notifications/initialized`, `completion/complete`, `prompts/list`, `resources/templates/list`, `subscriptions/listen`, `ping`, `logging/setLevel`, `tasks/*` - is **404 Not Found** with `-32601` and the message `Method not found: <method> (this server implements MCP 2026-07-28 only).`, so a legacy client that POSTs `initialize` gets a diagnostic it can surface to its user. The supported methods are in `error.data.supportedMethods`, alongside `data.supportedVersions`. `MCPServer` keeps its own `default:` arm throwing `-32601`; it is unreachable over HTTP (the transport 404s first) and exists as defense in depth for direct callers.
+Anything else - `initialize`, `notifications/initialized`, `completion/complete`, `prompts/list`, `resources/subscribe`, `subscriptions/listen`, `ping`, `logging/setLevel`, `tasks/*` - is **404 Not Found** with `-32601` and the message `Method not found: <method> (this server implements MCP 2026-07-28 only).`, so a legacy client that POSTs `initialize` gets a diagnostic it can surface to its user. The supported methods are in `error.data.supportedMethods`, alongside `data.supportedVersions`. `MCPServer` keeps its own `default:` arm throwing `-32601`; it is unreachable over HTTP (the transport 404s first) and exists as defense in depth for direct callers.
 
-`SERVER_INSTRUCTIONS` (`src/types/index.ts`, returned by `server/discover`) names every resource URI and every tool family, plus the age bounds: 1 minute for ticket custom fields, 15 minutes for the rest. `server.test.ts` and `resources/registry.test.ts` fail when a resource URI is missing from it.
+`SERVER_INSTRUCTIONS` (`src/types/index.ts`, returned by `server/discover`) names every resource URI and every tool family, plus the age bounds (1 minute for ticket custom fields, 15 minutes for the rest) and that no tool can attach a file. `server.test.ts` and `resources/registry.test.ts` fail when a resource URI is missing from it. It is model context on every connection, so it holds only what helps a model use the server and no single tool description says: nothing about headers, `_meta` or statelessness, which the client handles, and nothing about `structuredContent` or annotations, which clients read on their own.
 
 ### Message Format and Request Metadata (`params._meta`)
 
@@ -365,6 +367,8 @@ The POST body must be exactly one JSON-RPC request or notification; an array pay
 | `io.modelcontextprotocol/clientCapabilities` | object | **Yes** | Usually `{}`. This server requires no client capability, so it never emits `-32021` |
 | `io.modelcontextprotocol/clientInfo` | `{ name, version }` | No | Absence is legal and must be tolerated. Self-reported and never used for security decisions |
 
+Any other `_meta` key is ignored, including `io.modelcontextprotocol/logLevel`: this server declares no `logging` capability and never emits `notifications/message` (deprecated in this revision), so it does not validate a level it never acts on.
+
 ### Result Fields
 
 Every **result** (never an error response) carries `resultType` and a server identity in `_meta`. Results that are cacheable additionally carry `ttlMs` (milliseconds) and `cacheScope`.
@@ -372,20 +376,24 @@ Every **result** (never an error response) carries `resultType` and a server ide
 | Field | Where | Value here |
 |-------|-------|------------|
 | `resultType` | Every result | Always the literal `"complete"` - including on `isError: true` tool results, which are successful JSON-RPC results |
-| `_meta["io.modelcontextprotocol/serverInfo"]` | Every result | `{ name: "happyfox-mcp", version: <package.json version> }` |
-| `ttlMs` / `cacheScope` | `server/discover` | `3600000` / `"public"` - identical bytes for every caller |
+| `_meta["io.modelcontextprotocol/serverInfo"]` | Every result | `{ name: "happyfox-mcp", title: "HappyFox MCP Adapter", version: <package.json version> }`. It rides on every result, so it carries no `description`; no `websiteUrl` or `icons` either, since the project has no canonical site and icons would need hosting |
+| `ttlMs` / `cacheScope` | `server/discover`, `resources/templates/list` | `3600000` / `"public"` - identical bytes for every caller |
 | `ttlMs` / `cacheScope` | `tools/list`, `resources/list` | `900000` / `"private"` - scope-filtered, so caches must not be shared across authorization contexts |
 | `ttlMs` / `cacheScope` | `resources/read` | The remaining lifetime of the reference-cache entry served, at most `900000` (`60000` for `ticket-custom-fields`) / `"private"` - per-HappyFox-account data |
 | `ttlMs` / `cacheScope` | `tools/call` | **Absent.** `CallToolResult` is not cacheable; adding them would be as wrong as omitting them elsewhere |
+| `structuredContent` | `tools/call` | The tool's JSON result (object, array or any other JSON value), beside the one text block holding the same value as `JSON.stringify(result, null, 2)`. Absent when the result is a plain string, and on every `isError` result |
 
-Note the unit trap: `ReferenceCache.set` takes **seconds** (`REFERENCE_TTL_SECONDS` is `900`, and each resource's `ttlSeconds`), while `referenceCache.get()` and `ResourceRegistry.readResource()` return `ttlMs` in **milliseconds**. `CACHE_TTL_MS_DISCOVER` and `CACHE_TTL_MS_STANDARD` in `src/types/index.ts` are the only fixed millisecond values; `CACHE_TTL_MS_STANDARD` serves `tools/list` and `resources/list` only.
+Note the unit trap: `ReferenceCache.set` takes **seconds** (`REFERENCE_TTL_SECONDS` is `900`, and each resource's `ttlSeconds`), while `referenceCache.get()` and `ResourceRegistry.readResource()` return `ttlMs` in **milliseconds**. `CACHE_TTL_MS_DISCOVER` and `CACHE_TTL_MS_STANDARD` in `src/types/index.ts` are the only fixed millisecond values; `CACHE_TTL_MS_DISCOVER` serves `server/discover` and `resources/templates/list`, and `CACHE_TTL_MS_STANDARD` serves `tools/list` and `resources/list` only.
+
+No tool declares an `outputSchema`. HappyFox's response shapes are partly undocumented (see Unverified Behaviour), and a declared schema would turn conforming `structuredContent` into a MUST, so `structuredContent` is whatever HappyFox sent. `registry.test.ts` and `server.test.ts` fail if a tool gains one.
 
 `server/discover` declares exactly `capabilities: { tools: {}, resources: {} }` - bare empty objects. `listChanged` and `subscribe` are deliberately **not** declared: this server implements no `subscriptions/listen` stream, the only place those notifications could be delivered in this revision, so advertising them would be a promise it cannot keep. `completions`, `prompts` and `logging` are not declared either.
 
 ### Response Behavior
 - **Requests (with id)**: JSON-RPC response with `result` or `error`, HTTP 200 (or a transport status from the validation table)
 - **Notifications (no id)**: HTTP 202 Accepted, no body, no header validation, no work performed. This revision defines no client-to-server notifications over Streamable HTTP
-- **Tool execution errors**: HappyFox failures other than 401, arguments an endpoint rejects before sending (`INVALID_ID`, `INVALID_ARGUMENT`), and calls over the server's tool call rate limit (`RATE_LIMIT_EXCEEDED`, see Rate Limiting Strategy). They are `isError: true` results with `_meta.statusCode` and `_meta.errorCode` merged alongside `serverInfo`. Unprefixed `_meta` key names are legal - the prefix segment is optional
+- **Tool results**: one text block with the serialized JSON, plus `structuredContent` with the same value (see Result Fields)
+- **Tool execution errors**: HappyFox failures other than 401, arguments an endpoint rejects before sending (`INVALID_ID`, `INVALID_ARGUMENT`), and calls over the server's tool call rate limit (`RATE_LIMIT_EXCEEDED`, see Rate Limiting Strategy). They are `isError: true` results with `_meta.statusCode` and `_meta.errorCode` merged alongside `serverInfo`, one `Error: …` text block and no `structuredContent`. Unprefixed `_meta` key names are legal - the prefix segment is optional
 - **Scope failures**: never a result and never a `-326xx` error - HTTP 403 with a challenge
 - **HappyFox 401**: never a result - HTTP 401 with an `invalid_token` challenge, after the grant is ended
 - **Protocol errors**: JSON-RPC `error`, which carries neither `resultType` nor `_meta`. `MCPServer` passes a thrown value through as a JSON-RPC error only when it is a non-`Error` object with a numeric `code` and a string `message` (`isMCPError`); anything else becomes `-32603`
@@ -415,9 +423,10 @@ Note the two obligations attached to `-32602`: a request **malformed** at the pr
 Allocation rules for anything added later: `-32020` to `-32099` is reserved for the MCP specification, so implementation-defined codes must not be drawn from it, and `-32000` to `-32019` is a legacy sub-range new implementations should not use at all. `-32002` (resource not found, superseded by `-32602`) and `-32042` (URL elicitation required) MUST NOT be emitted. This codebase emits only `-32700`, `-32600`, `-32601`, `-32602`, `-32603`, `-32020` and `-32022` from the reserved range, plus the application-defined `401` and `403` that accompany the OAuth challenges.
 
 ### Pagination
-- `tools/list` and `resources/list` support cursor-based pagination (50 items per page)
+- `tools/list` and `resources/list` support cursor-based pagination (50 items per page). With 43 tools and 12 resources each is one page today, so `nextCursor` appears only in tests, which stub longer lists into the registries (see Testing Notes)
+- `resources/templates/list` is always one empty page with no `nextCursor`. It validates `cursor` the same way, so `"0"` is its only valid cursor
 - Pass `cursor` param to get next page. The cursor is the start index the server issues as `nextCursor`: a string matching `/^(0|[1-9][0-9]*)$/` no greater than the list length. Anything else answers `-32602` `Invalid cursor` at HTTP 200: a JSON number, `null`, a fraction, an exponent, a sign, a leading zero, whitespace, a suffix, `""` or an index past the end. A client holding a stale cursor should refetch from the start. `"0"` is valid even on the empty `resources/list`
-- `cacheScope` is identical across every page of one list; `ttlMs` may differ per page
+- `cacheScope` is identical across every page of one list (`"private"` for tools and resources, `"public"` for templates); `ttlMs` may differ per page
 - `tools/list` sorts by tool name (plain byte comparison, not `localeCompare`) before paginating, so the order is deterministic across requests and clients can cache the list reliably
 
 ## Tools and Resources
@@ -430,9 +439,20 @@ Allocation rules for anything added later: `-32020` to `-32099` is reserved for 
 - **Knowledge base** (2): get_kb_article, get_kb_section
 - **Ticket field choices** (1): update_ticket_custom_field_choices
 
-All 43 are registered with the `happyfox_` prefix and must appear in `TOOL_SCOPE_MAP` (`src/oauth/services/scope-enforcer.ts`) with the smallest scope that fits the scope table - a tool missing from that map is denied to every caller and never appears in `tools/list`. `test/unit/mcp/tools/registry.test.ts` enforces that every registered tool has an entry, that a tool with a `staff_id` property maps to `staff_id` in `TOOLS_REQUIRING_STAFF_ID`, and that every mapped parameter exists in the tool's schema. Name any new tool family in `SERVER_INSTRUCTIONS`. `tools/list` entries carry only the Tool definition: `registerToolModule` strips the internal `handler` key, which stays only in the registry's handler map.
+All 43 are registered with the `happyfox_` prefix and must appear in `TOOL_SCOPE_MAP` (`src/oauth/services/scope-enforcer.ts`) with the smallest scope that fits the scope table - a tool missing from that map is denied to every caller and never appears in `tools/list`. `test/unit/mcp/tools/registry.test.ts` enforces that every registered tool has an entry, that a tool with a `staff_id` property maps to `staff_id` in `TOOLS_REQUIRING_STAFF_ID`, and that every mapped parameter exists in the tool's schema. Name any new tool family in `SERVER_INSTRUCTIONS`. `tools/list` entries carry only the Tool definition (`name`, `title`, `description`, `inputSchema`, `annotations`): `registerToolModule` strips the internal `handler` key, which stays only in the registry's handler map.
 
 Tool descriptions and schemas are all the model sees, so they state documented formats exactly: a ticket, group, asset or custom field id is a positive integer as a number or digit string, and a contact id may also be an email address.
+
+### Tool Titles and Annotations
+
+Every tool has a human-readable `title` (e.g. `List Tickets`) and an `annotations` object with all four hints of the schema's `ToolAnnotations`, so no client falls back to the defaults (destructive, not idempotent, open world). `annotations.title` is not set, since `title` takes precedence. A tool states its hints only through `READ_ONLY` or `writes({ destructive, idempotent, openWorld })` from `src/mcp/tools/annotations.ts`, with a comment giving the reason. The definitions are applied literally:
+
+- **`readOnlyHint`**: `true` on exactly the 19 tools `TOOL_SCOPE_MAP` grants to `happyfox:read`, `false` on every other tool. Clients may run a read-only tool without asking the user, so a write marked read-only is the worst mistake here; `registry.test.ts` derives the expectation from `TOOL_SCOPE_MAP`. `READ_ONLY` also states `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`.
+- **`destructiveHint`**: `false` only when the tool purely adds: `add_contact_reply`, `forward_ticket`, `subscribe_to_ticket`, `create_contact_group` and `create_asset`. It is `true` whenever a call may delete or overwrite anything, which includes tools that look additive: `add_staff_reply` and `add_private_note` can change status, priority, assignee, tags and fields in the same call; `create_ticket` and `create_tickets_bulk` take `c-cf-` values that overwrite an existing contact's custom fields; `create_contact` and `upsert_contacts_bulk` are upserts that reset omitted custom fields (Docs/1092 §4); `add_contacts_to_group` overwrites `access_tickets` for a contact already in the group.
+- **`idempotentHint`**: `true` only when repeating the same call changes nothing further: the two deletes, `subscribe_to_ticket`, `unsubscribe_from_ticket`, `update_ticket_tags`, `update_ticket_custom_fields`, `update_contact_group`, `add_contacts_to_group` and `remove_contacts_from_group`. A repeat may still answer differently, as a second delete does. It is `false` wherever a repeat adds something: every create, reply, note and forward, `time_spent` in `update_ticket_properties`, `move_note`, a phone without an id in `update_contact`, new `contacts` in `update_asset`, and an `id: null` choice in `update_ticket_custom_field_choices`. `create_contact_group` stays `false` although names are unique, since the refusal of a duplicate is unverified.
+- **`openWorldHint`**: `true` only where a call can email a contact or an outside address: `add_staff_reply` (the contact with `update_customer`, plus `cc` and `bcc`), `forward_ticket`, `add_contact_reply` (`cc`, `bcc`), `create_ticket` and `create_tickets_bulk` (`cc`, `bcc`). Everything else stays inside the HappyFox account, including the private note `alert`, which reaches agents only. Docs/ do not say whether HappyFox emails a contact when a ticket or a contact is created; the ticket tools are open-world through `cc` and `bcc` regardless, and the contact tools are assumed closed (see Unverified Behaviour).
+
+When a tool gains a parameter, re-check its hints: one parameter that overwrites, repeats or emails changes the answer for the whole tool.
 
 ### Tool Behaviour Worth Knowing
 
@@ -481,7 +501,7 @@ Every resource URI is a flat `happyfox://{name}`, because `{name}` is the refere
 - `asset-types` and `reports` return one array merging `data` (or `rows`) from every page, not the page envelope. Later pages are requested as `?page=2` … `page_count` with `page` alone; a `page_count` over 50 is refused, and so is a page that repeats listed ids, as it would if HappyFox ignored `page`.
 - The three KB exports return any JSON object or array as HappyFox sends it, since Docs/360 §6 shows no body; a bare value is refused.
 
-A body of any other shape, and any HappyFox error, is neither returned nor cached. Every resource description states its shape and its age bound, and every URI appears in `SERVER_INSTRUCTIONS` and in the home page's resource list.
+A body of any other shape, and any HappyFox error, is neither returned nor cached. Every resource has a `name` and a distinct human-readable `title` (`Ticket Categories`, `Saved Reports`, `Knowledge Base Articles (External)` …). No resource sets `annotations` or `size`: `lastModified` and the size are unknown before a read, and an `audience` or `priority` would be a guess that could make a client hide reference data from the user or the model. Every resource description states its shape and its age bound, and every URI appears in `SERVER_INSTRUCTIONS` and in the home page's resource list.
 
 ### Staff ID
 
@@ -511,6 +531,7 @@ Each of these is unverified until tested against a live account:
 - `assignee:none` and `assignee:any`, which read Docs/1039's `--` as a bullet.
 - Whether `unresponded`, `breached` and `duedate` are `q` terms or bare URL parameters. Docs/1039 §2 marks only `has_attachments` as a search parameter, and `QUERY_DESCRIPTION` teaches all four as `q` terms.
 - The phone key of a new asset contact: `create_asset` and `update_asset` send the Docs/1092 §4 `phones` list, and `email: null` for a phone-only contact, since Docs/1201 §3-4 names neither.
+- Whether HappyFox emails a contact when `create_contact`, `upsert_contacts_bulk` or `update_contact` enables its portal login. Their `openWorldHint` is `false` on the assumption that it does not.
 - The success bodies of `staff_pvtnote`, `user_reply` and `update_custom_fields` (Docs/1039 §9-11), the login toggle and the contact group edit (Docs/1092 §7, §11), which the docs do not show. An empty one is reported as `INVALID_RESPONSE`.
 
 ## TypeScript Configuration
@@ -537,6 +558,7 @@ The project uses Cloudflare Workers' built-in TypeScript support - no build step
 - **Resource registry tests** clear the Cache API with `referenceCache.invalidate(auth, key)`, not raw URLs, because the key includes a credential hash.
 - **Unhandled rejections fail the run.** When a promise is expected to reject while fake timers advance, attach the assertion *before* advancing (see the retry tests in `test/unit/happyfox/client.test.ts`).
 - Storage isolation is per test file.
+- **Pagination past one page is tested with stubs.** `pagination across pages` in `test/unit/mcp/server.test.ts` spies on the private `toolRegistry.listTools` and `resourceRegistry.listResources` of one `MCPServer` to return 50, 51 or 120 entries, then follows every `nextCursor`. Keep it that way rather than adding a page-size parameter to the server.
 - **The tool call limiter is live in tests.** `wrangler.jsonc`'s `TOOL_CALL_LIMITER` runs in vitest through Miniflare (120 / 60 s), so `McpApiHandler` tests that pass `env` share a counter keyed `testaccount.happyfox.com`. Inject a fake with `{ ...env, TOOL_CALL_LIMITER: { limit: vi.fn().mockResolvedValue({ success }) } }`. `test/env.d.ts` declares `TOOL_CALL_LIMITER?: RateLimit`.
 - `@cloudflare/vitest-plugin` 1.13 peers `vitest ^4.1 || ^5` and no longer depends on Wrangler; keep `wrangler` in devDependencies for the dev, deploy and types scripts. `vitest` and `@vitest/coverage-istanbul` must be the same version, since the coverage package peers vitest exactly. Vitest 5 clears mocks before every test (`clearMocks` defaults to true), so give spies their implementation in `beforeEach`, not at module level. Vitest 5 writes its artifacts to `.vitest/`, which is gitignored.
 - Use `globalThis`, not `global`.
@@ -575,13 +597,14 @@ curl -X POST "$HOST/mcp" \
         "io.modelcontextprotocol/clientCapabilities":{}}}}'
 ```
 
-The other four methods are the same call with three things changed - the `Mcp-Method` header, the `method` in the body (they must match), and the params:
+The other five methods are the same call with three things changed - the `Mcp-Method` header, the `method` in the body (they must match), and the params:
 
 | Method | `Mcp-Name` | Body `params` beyond `_meta` |
 |--------|-----------|------------------------------|
 | `server/discover` | not sent | none. Requires no scope |
 | `tools/list` | not sent | optional `"cursor":"0"`. Filtered by the token's scopes, sorted by name, 50 per page |
 | `resources/list` | not sent | optional `"cursor":"0"`. Empty without `happyfox:read`, never an error |
+| `resources/templates/list` | not sent | optional `"cursor":"0"`. Always `"resourceTemplates":[]`; requires no scope |
 | `resources/read` | `happyfox://categories` | `"uri":"happyfox://categories"`. Requires `happyfox:read` |
 | `tools/call` (write) | `happyfox_add_staff_reply` | `"name":"happyfox_add_staff_reply","arguments":{"ticket_id":123,"plaintext":"Reply message","update_customer":true}`. Requires `happyfox:write`; `staff_id` is auto-injected when omitted. `ticket_id` is the ticket number, not the display id, and the contact is emailed only with `update_customer` true |
 
@@ -618,10 +641,11 @@ src/
 ├── cache/
 │   └── reference-cache.ts     # Cache API copy of the resources, keyed by host and credentials
 ├── mcp/
-│   ├── server.ts              # MCP protocol handler (server/discover, tools/*, resources/*)
+│   ├── server.ts              # MCP protocol handler (server/discover, tools/*, resources/*, resources/templates/list)
 │   ├── headers.ts             # Header character check, Mcp-Name =?base64?…?= sentinel decoding
 │   ├── tools/
 │   │   ├── registry.ts        # Tool registration, scope enforcement, tool call rate limit, staff_id injection, HappyFox 401 handling
+│   │   ├── annotations.ts     # READ_ONLY and writes(): the behaviour hints every tool states
 │   │   └── tickets.ts, contacts.ts, assets.ts, reports.ts, knowledge-base.ts, ticket-field-choices.ts
 │   └── resources/
 │       └── registry.ts        # Resource SOURCES, shape checks, page merging, caching

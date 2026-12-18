@@ -1,4 +1,5 @@
 import { MCPTool, HappyFoxAuth } from '../../types';
+import { READ_ONLY, writes } from './annotations';
 import { HappyFoxClient } from '../../happyfox/client';
 import { ContactEndpoints, MAX_BULK_CONTACTS, MAX_GROUP_CONTACTS } from '../../happyfox/endpoints/contacts';
 import { PHONE_TYPES } from '../../happyfox/endpoints/phones';
@@ -90,6 +91,10 @@ export class ContactTools {
     return [
       {
         name: 'happyfox_create_contact',
+        title: 'Create Contact',
+        // An upsert: an existing contact with this email has its name overwritten and its other custom fields
+        // reset (Docs/1092 §4). Each call adds the phones given.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Create a contact (POST /users/). If a contact with this email already exists, HappyFox edits it ' +
           'instead: the name is overwritten and every custom field not in custom_fields is reset. To change ' +
@@ -105,6 +110,9 @@ export class ContactTools {
       },
       {
         name: 'happyfox_upsert_contacts_bulk',
+        title: 'Create or Update Contacts in Bulk',
+        // As happyfox_create_contact, for each entry.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           `Create or edit 1 to ${MAX_BULK_CONTACTS} contacts in one request (POST /users/ with a list). ` +
           'HappyFox edits the contact that already has an entry\'s email, overwriting the fields given and ' +
@@ -131,6 +139,8 @@ export class ContactTools {
       },
       {
         name: 'happyfox_list_contacts',
+        title: 'List Contacts',
+        annotations: READ_ONLY,
         description:
           'List contacts one page at a time (GET /users/), as {page_info, data}. Each contact\'s `id` is ' +
           'what the other contact tools take.',
@@ -153,6 +163,8 @@ export class ContactTools {
       },
       {
         name: 'happyfox_get_contact',
+        title: 'Get Contact',
+        annotations: READ_ONLY,
         description:
           'Get one contact by id or email address (GET /user/<id or email>/): name, email, phones with ' +
           'their ids, contact_groups, custom_fields and ticket counts.',
@@ -167,6 +179,10 @@ export class ContactTools {
       },
       {
         name: 'happyfox_update_contact',
+        title: 'Update Contact',
+        // Overwrites the fields given and may reset custom fields left out. A phone without an id is added on
+        // every call.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Change an existing contact, addressed by id or email (POST /user/<id or email>/). Only the ' +
           'fields given are sent; give at least one. HappyFox documents that a contact write resets every ' +
@@ -201,6 +217,9 @@ export class ContactTools {
       },
       {
         name: 'happyfox_create_contact_group',
+        title: 'Create Contact Group',
+        // Only adds a group.
+        annotations: writes({ destructive: false, idempotent: false, openWorld: false }),
         description:
           'Create a contact group (POST /contact_groups/). Group names are unique. Returns the new group ' +
           `with its id. ${GROUP_LIST_LAG}`,
@@ -223,6 +242,8 @@ export class ContactTools {
       },
       {
         name: 'happyfox_get_contact_group',
+        title: 'Get Contact Group',
+        annotations: READ_ONLY,
         description:
           'Get one contact group, read live (GET /contact_group/<id>/): id, name, description, ' +
           'tagged_domains and contacts.',
@@ -237,6 +258,9 @@ export class ContactTools {
       },
       {
         name: 'happyfox_update_contact_group',
+        title: 'Update Contact Group',
+        // Replaces the description and the tagged domains with the values given.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Change a contact group\'s description, tagged domains or both (POST /contact_group/<id>/). ' +
           `These are the only fields HappyFox's edit takes, so a group cannot be renamed. ${GROUP_LIST_LAG}`,
@@ -259,6 +283,10 @@ export class ContactTools {
       },
       {
         name: 'happyfox_add_contacts_to_group',
+        title: 'Add Contacts to Group',
+        // Not purely additive: it overwrites access_tickets for a contact already in the group, which can
+        // revoke access. A repeat sets the same membership and access.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           `Add 1 to ${MAX_GROUP_CONTACTS} contacts to a contact group, or change their ticket access ` +
           '(POST /contact_group/<id>/update_contacts/). Returns a list of {data: {contact, access_tickets}, ' +
@@ -291,6 +319,9 @@ export class ContactTools {
       },
       {
         name: 'happyfox_remove_contacts_from_group',
+        title: 'Remove Contacts from Group',
+        // Removes memberships; nothing is left to remove on a repeat.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Remove contacts from a contact group (POST /contact_group/<id>/delete_contacts/). Returns a list ' +
           'of {data: {contact, message}, success}; success is false for a contact that is not in the group ' +

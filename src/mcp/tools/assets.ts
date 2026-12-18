@@ -1,4 +1,5 @@
 import { MCPTool, HappyFoxAuth } from '../../types';
+import { READ_ONLY, writes } from './annotations';
 import { HappyFoxClient } from '../../happyfox/client';
 import {
   ASSET_CUSTOM_FIELD_ID_PATTERN,
@@ -127,6 +128,8 @@ export class AssetTools {
     return [
       {
         name: 'happyfox_list_assets',
+        title: 'List Assets',
+        annotations: READ_ONLY,
         description:
           'List the assets of one asset type one page at a time (GET /assets/), as {page_info, data}. Each ' +
           'asset\'s `id` is what the other asset tools take; `display_id` is the label shown in HappyFox.',
@@ -143,6 +146,8 @@ export class AssetTools {
       },
       {
         name: 'happyfox_get_asset',
+        title: 'Get Asset',
+        annotations: READ_ONLY,
         description:
           'Get one asset (GET /asset/<id>/): name, display_id, asset_type, linked contacts and ' +
           'contact_groups, and custom_fields with their ids and values.',
@@ -157,6 +162,9 @@ export class AssetTools {
       },
       {
         name: 'happyfox_create_asset',
+        title: 'Create Asset',
+        // Only adds: an asset, its links and any new contacts.
+        annotations: writes({ destructive: false, idempotent: false, openWorld: false }),
         description:
           'Create an asset of one asset type (POST /assets/?asset_type=<id>). Needs asset_type_id, name and ' +
           'display_id. Returns the new asset with its id.',
@@ -180,6 +188,10 @@ export class AssetTools {
       },
       {
         name: 'happyfox_update_asset',
+        title: 'Update Asset',
+        // Overwrites the fields given and may replace the asset's links. contacts creates contacts on every
+        // call.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Change an asset (PUT /asset/<id>/). Only the fields given are sent; give at least one besides ' +
           'updated_by. Returns the updated asset, shaped like happyfox_get_asset.',
@@ -214,6 +226,9 @@ export class AssetTools {
       },
       {
         name: 'happyfox_delete_asset',
+        title: 'Delete Asset',
+        // Permanent. A repeat finds no asset and deletes nothing more.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Delete an asset permanently (DELETE /asset/<id>/). Only an active agent whose role has the ' +
           'Manage Assets permission can delete assets; HappyFox checks the agent in deleted_by.',
@@ -229,6 +244,8 @@ export class AssetTools {
       },
       {
         name: 'happyfox_list_asset_custom_fields',
+        title: 'List Asset Custom Fields',
+        annotations: READ_ONLY,
         description:
           'List the custom field definitions of one asset type one page at a time (GET /asset_custom_fields/), ' +
           'as {page_info, data} of {id, name, type, asset_type, choices}. The ids key custom_fields in ' +
@@ -246,6 +263,8 @@ export class AssetTools {
       },
       {
         name: 'happyfox_get_asset_custom_field',
+        title: 'Get Asset Custom Field',
+        annotations: READ_ONLY,
         description:
           'Get one asset custom field definition (GET /asset_custom_field/<id>/): id, name, type, asset_type ' +
           'and choices.',
@@ -263,6 +282,8 @@ export class AssetTools {
       },
       {
         name: 'happyfox_get_asset_type',
+        title: 'Get Asset Type',
+        annotations: READ_ONLY,
         description:
           'Get one asset type (GET /asset_type/<id>/): id, name, description and settings. ' +
           'happyfox://asset-types lists every asset type.',

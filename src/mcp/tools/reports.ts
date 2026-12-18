@@ -1,4 +1,5 @@
 import { MCPTool, HappyFoxAuth } from '../../types';
+import { READ_ONLY } from './annotations';
 import { HappyFoxClient } from '../../happyfox/client';
 import {
   MAX_REPORT_PAGE_SIZE,
@@ -86,6 +87,8 @@ export class ReportTools {
     return [
       {
         name: 'happyfox_get_report_summary',
+        title: 'Get Report Summary',
+        annotations: READ_ONLY,
         description:
           'Get the headline counts of one saved report (GET /report/<id>/): {ticket_count, completed_count, ' +
           'assigned_count, pending_count, unassigned_count} over the tickets the report matches. Takes no ' +
@@ -99,6 +102,8 @@ export class ReportTools {
       },
       {
         name: 'happyfox_get_report_tabular_data',
+        title: 'Get Report Tabular Data',
+        annotations: READ_ONLY,
         description:
           'Get one page of a saved report\'s tabular view (GET /report/<id>/tabulardata/): {rows, ' +
           `${PAGE_ENVELOPE}}. Each row is a ticket: \`id\` is the numeric ticket number the ticket tools take, ` +
@@ -123,6 +128,8 @@ export class ReportTools {
       },
       {
         name: 'happyfox_get_report_response_stats',
+        title: 'Get Report Response Stats',
+        annotations: READ_ONLY,
         description:
           'Get a saved report\'s response statistics (GET /report/<id>/responsestats/): a JSON array of ' +
           '{avg, unit} objects, each with one breakdown list (average_first_response_time, ' +
@@ -137,6 +144,8 @@ export class ReportTools {
       },
       {
         name: 'happyfox_get_report_staff_performance',
+        title: 'Get Report Staff Performance',
+        annotations: READ_ONLY,
         description:
           'Get one page of per-agent performance in a saved report (GET /report/<id>/staffperformance/): ' +
           '{staff_performance: [{staff_id, name, average_first_response_time, average_response_time, ' +
@@ -151,6 +160,8 @@ export class ReportTools {
       },
       {
         name: 'happyfox_get_report_staff_activity',
+        title: 'Get Report Staff Activity',
+        annotations: READ_ONLY,
         description:
           'Get one page of per-agent ticket activity in a saved report (GET /report/<id>/staffactivity/): ' +
           '{staff_activity: [{staff_id, name, assigned, pending, completed, participated, no_of_replies, ' +
@@ -164,6 +175,8 @@ export class ReportTools {
       },
       {
         name: 'happyfox_get_report_contact_activity',
+        title: 'Get Report Contact Activity',
+        annotations: READ_ONLY,
         description:
           'Get one page of per-contact ticket activity in a saved report (GET /report/<id>/customeractivity/): ' +
           '{customer_activity: [{contact_id, name, email, no_of_tickets, pending_tickets, completed_tickets, ' +
@@ -178,6 +191,8 @@ export class ReportTools {
       },
       {
         name: 'happyfox_get_report_sla_performance',
+        title: 'Get Report SLA Performance',
+        annotations: READ_ONLY,
         description:
           'Get a saved report\'s SLA performance (GET /report/<id>/slaentries/): a JSON array with one ' +
           '{name, target, achieved, ticketsChecked, ticketsBreached} per SLA. achieved is the percentage of ' +

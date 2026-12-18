@@ -457,6 +457,161 @@ describe("ToolRegistry", () => {
       }
     });
 
+    // Clients may run a read-only tool without asking the user, so a write marked read-only is the
+    // worst mistake these hints can make. The expectation comes from the scope map, not from a list.
+    describe("annotations", () => {
+      const HINTS = ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"];
+      const hintsOf = (name: string) => registered().find(tool => tool.name === `happyfox_${name}`)!.annotations!;
+
+      it("marks exactly the happyfox:read tools read-only", () => {
+        const readTools = Object.keys(TOOL_SCOPE_MAP).filter(name => TOOL_SCOPE_MAP[name].includes("happyfox:read"));
+        expect(readTools).toHaveLength(19);
+
+        for (const tool of registered()) {
+          expect(tool.annotations?.readOnlyHint, tool.name).toBe(readTools.includes(tool.name));
+        }
+        expect(registered().filter(tool => tool.annotations?.readOnlyHint === true).map(tool => tool.name).sort())
+          .toEqual([...readTools].sort());
+      });
+
+      it("never marks a tool that needs happyfox:write or happyfox:admin read-only", () => {
+        for (const tool of registered()) {
+          const scopes = TOOL_SCOPE_MAP[tool.name];
+          if (scopes.some(scope => scope !== "happyfox:read")) {
+            expect(tool.annotations?.readOnlyHint, tool.name).toBe(false);
+          }
+        }
+      });
+
+      it("gives every tool a title and all four hints as booleans", () => {
+        for (const tool of registered()) {
+          expect(tool.title, tool.name).toMatch(/^[A-Z][A-Za-z ()-]+$/);
+          expect(Object.keys(tool.annotations ?? {}).sort(), tool.name).toEqual(HINTS);
+          for (const hint of HINTS) {
+            expect(typeof (tool.annotations as Record<string, unknown>)[hint], `${tool.name}.${hint}`).toBe("boolean");
+          }
+        }
+      });
+
+      it("gives every tool a distinct title", () => {
+        const titles = registered().map(tool => tool.title);
+        expect(new Set(titles).size).toBe(titles.length);
+      });
+
+      it("states closed-world, non-destructive, idempotent hints on every read-only tool", () => {
+        for (const tool of registered().filter(t => t.annotations?.readOnlyHint)) {
+          expect(tool.annotations, tool.name).toEqual({
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          });
+        }
+      });
+
+      it.each([
+        "delete_ticket",
+        "delete_asset",
+        "update_ticket_custom_field_choices",
+        "move_ticket_category",
+        "update_ticket_tags",
+        "update_ticket_custom_fields",
+        "update_ticket_properties",
+        "unsubscribe_from_ticket",
+        "create_contact",
+        "upsert_contacts_bulk",
+        "update_contact",
+        "update_contact_group",
+        "add_contacts_to_group",
+        "remove_contacts_from_group",
+        "update_asset",
+        // These add a message, but the same call can overwrite status, priority, assignee and fields.
+        "add_staff_reply",
+        "add_private_note",
+        // c-cf- values overwrite an existing contact's custom fields.
+        "create_ticket",
+        "create_tickets_bulk",
+      ])("marks %s destructive", (name) => {
+        expect(hintsOf(name)).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+      });
+
+      it("marks every happyfox:admin tool destructive", () => {
+        for (const tool of registered()) {
+          if (TOOL_SCOPE_MAP[tool.name].includes("happyfox:admin")) {
+            expect(tool.annotations?.destructiveHint, tool.name).toBe(true);
+          }
+        }
+      });
+
+      it("marks only the purely additive writes non-destructive", () => {
+        const additive = registered()
+          .filter(tool => tool.annotations?.readOnlyHint === false && tool.annotations.destructiveHint === false)
+          .map(tool => tool.name)
+          .sort();
+
+        expect(additive).toEqual([
+          "happyfox_add_contact_reply",
+          "happyfox_create_asset",
+          "happyfox_create_contact_group",
+          "happyfox_forward_ticket",
+          "happyfox_subscribe_to_ticket",
+        ]);
+      });
+
+      it("marks as open-world only the tools that can email a contact or an outside address", () => {
+        const open = registered().filter(tool => tool.annotations?.openWorldHint).map(tool => tool.name).sort();
+
+        expect(open).toEqual([
+          "happyfox_add_contact_reply",
+          "happyfox_add_staff_reply",
+          "happyfox_create_ticket",
+          "happyfox_create_tickets_bulk",
+          "happyfox_forward_ticket",
+        ]);
+      });
+
+      it("marks as idempotent only the writes whose repeat changes nothing further", () => {
+        const idempotent = registered()
+          .filter(tool => tool.annotations?.readOnlyHint === false && tool.annotations.idempotentHint)
+          .map(tool => tool.name)
+          .sort();
+
+        expect(idempotent).toEqual([
+          "happyfox_add_contacts_to_group",
+          "happyfox_delete_asset",
+          "happyfox_delete_ticket",
+          "happyfox_remove_contacts_from_group",
+          "happyfox_subscribe_to_ticket",
+          "happyfox_unsubscribe_from_ticket",
+          "happyfox_update_contact_group",
+          "happyfox_update_ticket_custom_fields",
+          "happyfox_update_ticket_tags",
+        ]);
+      });
+
+      it("never calls a tool that creates, replies or forwards idempotent", () => {
+        for (const name of ["create_ticket", "create_tickets_bulk", "create_contact", "create_asset", "add_staff_reply",
+          "add_private_note", "add_contact_reply", "forward_ticket"]) {
+          expect(hintsOf(name).idempotentHint, name).toBe(false);
+        }
+      });
+
+      it("declares no outputSchema, which would make conforming structuredContent a MUST", () => {
+        for (const tool of registered()) {
+          expect(tool, tool.name).not.toHaveProperty("outputSchema");
+        }
+      });
+
+      it("lists the same title and annotations it registered, still without the handler name", async () => {
+        const listed = await registry.listTools(allScopes);
+
+        expect(listed).toHaveLength(43);
+        for (const tool of listed) {
+          expect(Object.keys(tool).sort(), tool.name).toEqual(["annotations", "description", "inputSchema", "name", "title"]);
+        }
+      });
+    });
+
     it("gives every registered tool a scope, so none is invisible", () => {
       for (const tool of registered()) {
         expect(TOOL_SCOPE_MAP[tool.name], tool.name).toBeDefined();

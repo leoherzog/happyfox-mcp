@@ -39,7 +39,7 @@ function req(
   };
 }
 
-const SERVER_INFO = { name: "happyfox-mcp", version: packageJson.version };
+const SERVER_INFO = { name: "happyfox-mcp", title: "HappyFox MCP Adapter", version: packageJson.version };
 
 describe("MCPServer", () => {
   // Authentication is handled by the OAuth layer; MCPServer receives a ready AuthContext.
@@ -74,6 +74,7 @@ describe("MCPServer", () => {
         "notifications/initialized",
         "completion/complete",
         "prompts/list",
+        "resources/subscribe",
         "subscriptions/listen"
       ]) {
         const result = await server.handleRequest(req(method));
@@ -134,6 +135,14 @@ describe("MCPServer", () => {
       for (const family of ["tickets", "contacts", "contact groups", "assets", "reports", "knowledge base", "ticket custom field choices"]) {
         expect(instructions).toContain(family);
       }
+    });
+
+    // The client sets the protocol headers itself, so describing them only costs model context.
+    it("keeps transport details out of the instructions", async () => {
+      const instructions = (await server.handleRequest(req("server/discover"))).result?.instructions as string;
+
+      expect(instructions).not.toMatch(/stateless|MCP-Protocol-Version|Mcp-Method|_meta/);
+      expect(instructions).toContain("No tool can attach a file.");
     });
 
     it("carries the required caching hints", async () => {
@@ -261,12 +270,36 @@ describe("MCPServer", () => {
       }
     });
 
-    it("includes nextCursor when more items exist", async () => {
-      const first = await server.handleRequest(req("tools/list"));
-      const allTools = (first.result?.tools as unknown[])?.length ?? 0;
+    it("issues no nextCursor while every tool fits on one page", async () => {
+      const admin = new MCPServer({ ...testAuthContext, scopes: ["happyfox:read", "happyfox:write", "happyfox:admin"] });
+      const first = await admin.handleRequest(req("tools/list"));
 
-      if (allTools >= 50) {
-        expect(first.result?.nextCursor).toBeDefined();
+      expect(first.result?.tools).toHaveLength(43);
+      expect(first.result).not.toHaveProperty("nextCursor");
+    });
+
+    it("lists every tool with a title and all four behaviour hints", async () => {
+      const admin = new MCPServer({ ...testAuthContext, scopes: ["happyfox:read", "happyfox:write", "happyfox:admin"] });
+      const tools = (await admin.handleRequest(req("tools/list"))).result?.tools as Record<string, any>[];
+
+      for (const tool of tools) {
+        expect(typeof tool.title, tool.name).toBe("string");
+        expect(Object.keys(tool.annotations).sort(), tool.name).toEqual(
+          ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"]
+        );
+        // No outputSchema: HappyFox's response shapes are partly undocumented, and declaring one
+        // would make conforming to it a MUST.
+        expect(tool, tool.name).not.toHaveProperty("outputSchema");
+      }
+    });
+
+    it("marks every tool a read-only caller sees as read-only", async () => {
+      const readOnly = new MCPServer({ ...testAuthContext, scopes: ["happyfox:read"] });
+      const tools = (await readOnly.handleRequest(req("tools/list"))).result?.tools as Record<string, any>[];
+
+      expect(tools).toHaveLength(19);
+      for (const tool of tools) {
+        expect(tool.annotations.readOnlyHint, tool.name).toBe(true);
       }
     });
 
@@ -393,6 +426,72 @@ describe("MCPServer", () => {
       expect(result.result?.resultType).toBe("complete");
       expect(result.result?._meta?.[META_SERVER_INFO]).toEqual(SERVER_INFO);
       expect((result.result?.content as { type: string }[])[0].type).toBe("text");
+    });
+
+    it("returns a JSON object result as structuredContent beside its serialized text", async () => {
+      const ticket = { id: 7, subject: "Printer", tags: ["a", "b"], assignee: null };
+      const okServer = new MCPServer(testAuthContext);
+      vi.spyOn((okServer as any).toolRegistry, "callToolWithAuth").mockResolvedValue(ticket);
+
+      const result = await okServer.handleRequest(
+        req("tools/call", { name: "happyfox_get_ticket", arguments: { ticket_id: 7 } })
+      );
+
+      expect(result.result?.structuredContent).toEqual(ticket);
+      const content = result.result?.content as { type: string; text: string }[];
+      expect(content).toHaveLength(1);
+      expect(content[0].type).toBe("text");
+      expect(content[0].text).toBe(JSON.stringify(ticket, null, 2));
+      expect(JSON.parse(content[0].text)).toEqual(result.result?.structuredContent);
+    });
+
+    // structuredContent may be any JSON value; the bulk and group tools return lists.
+    it.each([
+      ["an array", [{ id: 1, success: true }, { success: false }]],
+      ["an empty object", {}],
+      ["an empty array", []],
+      ["a number", 3],
+      ["false", false],
+      ["null", null],
+    ])("returns %s as structuredContent", async (_label, value) => {
+      const okServer = new MCPServer(testAuthContext);
+      vi.spyOn((okServer as any).toolRegistry, "callToolWithAuth").mockResolvedValue(value);
+
+      const result = await okServer.handleRequest(
+        req("tools/call", { name: "happyfox_list_tickets", arguments: {} })
+      );
+
+      expect(result.result).toHaveProperty("structuredContent");
+      expect(result.result?.structuredContent).toEqual(value);
+      expect((result.result?.content as { text: string }[])[0].text).toBe(JSON.stringify(value, null, 2));
+    });
+
+    it("returns a plain string result as text only, without structuredContent", async () => {
+      const okServer = new MCPServer(testAuthContext);
+      vi.spyOn((okServer as any).toolRegistry, "callToolWithAuth").mockResolvedValue("done");
+
+      const result = await okServer.handleRequest(
+        req("tools/call", { name: "happyfox_list_tickets", arguments: {} })
+      );
+
+      expect(result.result?.content).toEqual([{ type: "text", text: "done" }]);
+      expect(result.result).not.toHaveProperty("structuredContent");
+    });
+
+    it("carries no structuredContent on an isError result", async () => {
+      const { ToolExecutionError } = await import("../../../src/types");
+      for (const failure of [new ToolExecutionError("Ticket not found", 404, "API_ERROR"), new Error("boom"), { id: 1 }]) {
+        const errorServer = new MCPServer(testAuthContext);
+        vi.spyOn((errorServer as any).toolRegistry, "callToolWithAuth").mockRejectedValue(failure);
+
+        const result = await errorServer.handleRequest(
+          req("tools/call", { name: "happyfox_get_ticket", arguments: { ticket_id: 1 } })
+        );
+
+        expect(result.result?.isError).toBe(true);
+        expect(result.result).not.toHaveProperty("structuredContent");
+        expect((result.result?.content as { type: string }[])[0].type).toBe("text");
+      }
     });
 
     it("does not set isError on success", async () => {
@@ -536,6 +635,194 @@ describe("MCPServer", () => {
       expect(result.result?.resultType).toBe("complete");
       expect(result.result?.ttlMs).toBe(CACHE_TTL_MS_STANDARD);
       expect(result.result?.cacheScope).toBe("private");
+    });
+  });
+
+  describe("handleResourceTemplatesList", () => {
+    it("returns an empty, complete list: this server has no templated resources", async () => {
+      const result = await server.handleRequest(req("resources/templates/list"));
+
+      expect(result.error).toBeUndefined();
+      expect(result.result?.resourceTemplates).toEqual([]);
+      expect(result.result?.resultType).toBe("complete");
+      expect(result.result?._meta?.[META_SERVER_INFO]).toEqual(SERVER_INFO);
+      expect(result.result).not.toHaveProperty("nextCursor");
+    });
+
+    it("carries public caching hints (the empty list is the same for every caller)", async () => {
+      const result = await server.handleRequest(req("resources/templates/list"));
+
+      expect(result.result?.ttlMs).toBe(3_600_000);
+      expect(result.result?.cacheScope).toBe("public");
+    });
+
+    it("answers the same without any granted scope", async () => {
+      const unscoped = new MCPServer({ ...testAuthContext, scopes: [] });
+      const scoped = await server.handleRequest(req("resources/templates/list"));
+      const result = await unscoped.handleRequest(req("resources/templates/list"));
+
+      expect(JSON.stringify(result)).toBe(JSON.stringify(scoped));
+    });
+
+    it("accepts cursor \"0\", the only cursor an empty list has", async () => {
+      const result = await server.handleRequest(req("resources/templates/list", { cursor: "0" }));
+
+      expect(result.error).toBeUndefined();
+      expect(result.result?.resourceTemplates).toEqual([]);
+      expect(result.result?.cacheScope).toBe("public");
+      expect(result.result).not.toHaveProperty("nextCursor");
+    });
+
+    it.each(["1", "50", "5abc", "1.5", "1e2", " 0", "00", "-0", "", 0, null, ["0"]])(
+      "rejects the cursor %j with -32602",
+      async (cursor) => {
+        const result = await server.handleRequest(req("resources/templates/list", { cursor }));
+
+        expect(result.error).toEqual({ code: -32602, message: "Invalid cursor" });
+        expect(result.result).toBeUndefined();
+      }
+    );
+  });
+
+  // 43 tools and 12 resources fit on one 50-item page, so these tests stub longer lists into the
+  // registries to reach the nextCursor path. Nothing in the server changes for them.
+  describe("pagination across pages", () => {
+    const allScopesContext: AuthContext = {
+      ...testAuthContext,
+      scopes: ["happyfox:read", "happyfox:write", "happyfox:admin"],
+    };
+
+    /** A server whose tool and resource registries list `count` entries each. */
+    function serverListing(count: number): { paged: MCPServer; toolNames: string[]; uris: string[] } {
+      const paged = new MCPServer(allScopesContext);
+      const tools = Array.from({ length: count }, (_, i) => ({
+        name: `tool_${String(i).padStart(3, "0")}`,
+        description: "d",
+        inputSchema: { type: "object", properties: {} },
+      }));
+      const resources = Array.from({ length: count }, (_, i) => ({
+        uri: `happyfox://stub-${String(i).padStart(3, "0")}`,
+        name: `Stub ${i}`,
+        description: "d",
+        mimeType: "application/json",
+      }));
+      // Reversed, so the tools/list order under test comes from the server's sort.
+      vi.spyOn((paged as any).toolRegistry, "listTools").mockResolvedValue([...tools].reverse());
+      vi.spyOn((paged as any).resourceRegistry, "listResources").mockResolvedValue(resources);
+      return { paged, toolNames: tools.map(t => t.name), uris: resources.map(r => r.uri) };
+    }
+
+    /** Follow nextCursor from the first page to the last, returning every page's result. */
+    async function everyPage(paged: MCPServer, method: string): Promise<Record<string, any>[]> {
+      const pages: Record<string, any>[] = [];
+      let cursor: unknown;
+      do {
+        const response = await paged.handleRequest(req(method, cursor === undefined ? {} : { cursor }));
+        expect(response.error).toBeUndefined();
+        pages.push(response.result as Record<string, any>);
+        cursor = response.result?.nextCursor;
+        expect(pages.length).toBeLessThanOrEqual(10);
+      } while (cursor !== undefined);
+      return pages;
+    }
+
+    const lists = [
+      { method: "tools/list", key: "tools", id: "name", expected: (s: ReturnType<typeof serverListing>) => s.toolNames },
+      { method: "resources/list", key: "resources", id: "uri", expected: (s: ReturnType<typeof serverListing>) => s.uris },
+    ] as const;
+
+    for (const { method, key, id, expected } of lists) {
+      describe(method, () => {
+        it("puts 50 items and nextCursor \"50\" on page 1 of 51, and the remainder on page 2", async () => {
+          const stub = serverListing(51);
+
+          const first = await stub.paged.handleRequest(req(method));
+          expect(first.result?.[key]).toHaveLength(50);
+          expect(first.result?.nextCursor).toBe("50");
+
+          const second = await stub.paged.handleRequest(req(method, { cursor: first.result?.nextCursor }));
+          expect((second.result?.[key] as Record<string, string>[]).map(item => item[id])).toEqual(
+            expected(stub).slice(50)
+          );
+          expect(second.result?.[key]).toHaveLength(1);
+          expect(second.result).not.toHaveProperty("nextCursor");
+        });
+
+        it("issues no nextCursor for exactly 50 items", async () => {
+          const { paged } = serverListing(50);
+          const only = await paged.handleRequest(req(method));
+
+          expect(only.result?.[key]).toHaveLength(50);
+          expect(only.result).not.toHaveProperty("nextCursor");
+        });
+
+        it("keeps cacheScope and an integer ttlMs on every page", async () => {
+          const { paged } = serverListing(120);
+          const pages = await everyPage(paged, method);
+
+          expect(pages.map(page => page.nextCursor)).toEqual(["50", "100", undefined]);
+          for (const page of pages) {
+            expect(page.resultType).toBe("complete");
+            expect(page.cacheScope).toBe("private");
+            expect(Number.isInteger(page.ttlMs)).toBe(true);
+            expect(page.ttlMs).toBeGreaterThanOrEqual(0);
+          }
+          expect(new Set(pages.map(page => page.cacheScope)).size).toBe(1);
+        });
+
+        it("yields the full ordered list, without duplicates, when every cursor is followed", async () => {
+          const stub = serverListing(120);
+          const pages = await everyPage(stub.paged, method);
+          const ids = pages.flatMap(page => (page[key] as Record<string, string>[]).map(item => item[id]));
+
+          expect(pages.map(page => page[key].length)).toEqual([50, 50, 20]);
+          expect(ids).toEqual(expected(stub));
+          expect(new Set(ids).size).toBe(120);
+        });
+
+        it("accepts the list length as the cursor of an empty last page, and nothing past it", async () => {
+          const { paged } = serverListing(51);
+
+          const end = await paged.handleRequest(req(method, { cursor: "51" }));
+          expect(end.result?.[key]).toEqual([]);
+          expect(end.result).not.toHaveProperty("nextCursor");
+          expect(end.result?.cacheScope).toBe("private");
+
+          const past = await paged.handleRequest(req(method, { cursor: "52" }));
+          expect(past.error).toEqual({ code: -32602, message: "Invalid cursor" });
+        });
+      });
+    }
+
+    describe("resources/templates/list", () => {
+      it("is one empty page however long the other lists are", async () => {
+        const { paged } = serverListing(120);
+        const pages = await everyPage(paged, "resources/templates/list");
+
+        expect(pages).toHaveLength(1);
+        expect(pages[0].resourceTemplates).toEqual([]);
+        expect(pages[0].cacheScope).toBe("public");
+        expect(Number.isInteger(pages[0].ttlMs)).toBe(true);
+        expect(pages[0].ttlMs).toBeGreaterThanOrEqual(0);
+      });
+
+      it("never accepts the nextCursor another list issued", async () => {
+        const { paged } = serverListing(120);
+        const result = await paged.handleRequest(req("resources/templates/list", { cursor: "50" }));
+
+        expect(result.error).toEqual({ code: -32602, message: "Invalid cursor" });
+      });
+    });
+
+    it("lists the real registries in one page each, with no nextCursor", async () => {
+      const real = new MCPServer(allScopesContext);
+      const tools = await real.handleRequest(req("tools/list"));
+      const resources = await real.handleRequest(req("resources/list"));
+
+      expect(tools.result?.tools).toHaveLength(43);
+      expect(tools.result).not.toHaveProperty("nextCursor");
+      expect(resources.result?.resources).toHaveLength(12);
+      expect(resources.result).not.toHaveProperty("nextCursor");
     });
   });
 

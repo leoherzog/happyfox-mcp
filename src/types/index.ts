@@ -34,6 +34,7 @@ export const SUPPORTED_METHODS = [
   'tools/list',
   'tools/call',
   'resources/list',
+  'resources/templates/list',
   'resources/read',
 ] as const;
 
@@ -83,7 +84,7 @@ export const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
 // Cache hints, in milliseconds (ReferenceCache stores seconds - do not mix)
 // ---------------------------------------------------------------------------
 
-/** server/discover: identical for every caller. */
+/** server/discover and resources/templates/list: identical for every caller. */
 export const CACHE_TTL_MS_DISCOVER = 3_600_000;
 /**
  * tools/list and resources/list. resources/read instead reports the remaining lifetime of the
@@ -98,10 +99,14 @@ export const CACHE_TTL_MS_STANDARD = 900_000;
 /** Emitted in every result's `_meta` under META_SERVER_INFO. */
 export const SERVER_INFO: Implementation = {
   name: 'happyfox-mcp',
+  title: 'HappyFox MCP Adapter',
   version: packageJson.version,
 };
 
-/** Optional natural-language guidance returned by server/discover; names every resource URI. */
+/**
+ * Optional natural-language guidance returned by server/discover; names every resource URI. It is
+ * model context on every connection, so it holds only what no single tool description says.
+ */
 export const SERVER_INSTRUCTIONS =
   'HappyFox helpdesk adapter. Tools cover tickets, contacts and contact groups, assets, saved ' +
   'reports, the knowledge base and ticket custom field choices; tools/list shows the ones the ' +
@@ -112,8 +117,7 @@ export const SERVER_INSTRUCTIONS =
   'happyfox://reports. happyfox://kb-articles, happyfox://kb-internal-articles and ' +
   'happyfox://kb-sections export the knowledge base. ' +
   'Resources are cached: ticket custom fields for up to 1 minute, the rest for up to 15 minutes. ' +
-  'This server is stateless: every request must carry its own MCP-Protocol-Version, Mcp-Method ' +
-  'and params._meta.';
+  'No tool can attach a file.';
 
 // ---------------------------------------------------------------------------
 // Identity / capability shapes
@@ -121,6 +125,8 @@ export const SERVER_INSTRUCTIONS =
 
 interface Implementation {
   name: string;
+  /** Display name; `name` stays the programmatic identifier. */
+  title?: string;
   version: string;
 }
 
@@ -194,6 +200,11 @@ export interface ListResourcesResult extends CacheableResult {
   nextCursor?: string;
 }
 
+/** This server has no templated resources, so the list is always empty. */
+export interface ListResourceTemplatesResult extends CacheableResult {
+  resourceTemplates: never[];
+}
+
 export interface ReadResourceResult extends CacheableResult {
   contents: MCPResourceContent[];
 }
@@ -265,9 +276,26 @@ export interface AuthContext {
   scopes: string[];
 }
 
+/** Behaviour hints for clients (ToolAnnotations in the MCP schema). Every tool here sets all four. */
+export interface ToolAnnotations {
+  /** Display name; this server sets Tool.title instead, which takes precedence. */
+  title?: string;
+  /** true: the tool does not modify its environment. */
+  readOnlyHint?: boolean;
+  /** true: the tool may delete or overwrite; false: it only adds. Meaningful only when not read-only. */
+  destructiveHint?: boolean;
+  /** true: repeating the call with the same arguments has no additional effect. */
+  idempotentHint?: boolean;
+  /** true: the tool may reach entities outside the HappyFox account. */
+  openWorldHint?: boolean;
+}
+
 export interface MCPTool {
   name: string;
+  /** Human-readable display name. */
+  title?: string;
   description: string;
+  annotations?: ToolAnnotations;
   inputSchema: {
     type: 'object';
     properties: Record<string, any>;
@@ -278,6 +306,8 @@ export interface MCPTool {
 export interface MCPResource {
   uri: string;
   name: string;
+  /** Human-readable display name. */
+  title?: string;
   description: string;
   mimeType: string;
 }

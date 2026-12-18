@@ -1,4 +1,5 @@
 import { MCPTool, HappyFoxAuth } from '../../types';
+import { writes } from './annotations';
 import { HappyFoxClient, HappyFoxAPIError } from '../../happyfox/client';
 import { TicketFieldChoiceEndpoints } from '../../happyfox/endpoints/ticket-field-choices';
 import { referenceCache } from '../../cache/reference-cache';
@@ -11,6 +12,10 @@ export class TicketFieldChoiceTools {
     return [
       {
         name: 'happyfox_update_ticket_custom_field_choices',
+        title: 'Replace Ticket Custom Field Choices',
+        // Deletes every choice left out, account-wide. A choice sent with id null is created again on every
+        // call.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Replace the choices of one dropdown or multiple-choice ticket custom field (PUT ' +
           '/ticket_custom_field/<id>/). This is an account-wide configuration change: `choices` becomes the ' +

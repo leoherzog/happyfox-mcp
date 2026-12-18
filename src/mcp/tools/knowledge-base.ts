@@ -1,4 +1,5 @@
 import { MCPTool, HappyFoxAuth } from '../../types';
+import { READ_ONLY } from './annotations';
 import { HappyFoxClient } from '../../happyfox/client';
 import { KnowledgeBaseEndpoints } from '../../happyfox/endpoints/knowledge-base';
 
@@ -10,6 +11,8 @@ export class KnowledgeBaseTools {
     return [
       {
         name: 'happyfox_get_kb_article',
+        title: 'Get Knowledge Base Article',
+        annotations: READ_ONLY,
         description:
           'Export one external (public) knowledge base article (GET /kb/article/<id>), read live. Internal ' +
           'articles cannot be fetched one at a time: read happyfox://kb-internal-articles instead. HappyFox ' +
@@ -28,6 +31,8 @@ export class KnowledgeBaseTools {
       },
       {
         name: 'happyfox_get_kb_section',
+        title: 'Get Knowledge Base Section',
+        annotations: READ_ONLY,
         description:
           'Export one knowledge base section (GET /kb/section/<id>), read live. HappyFox does not document ' +
           'the response shape.',

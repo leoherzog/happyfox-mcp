@@ -154,6 +154,29 @@ describe('ResourceRegistry', () => {
       expect(groups.description).toContain('happyfox_get_contact_group');
     });
 
+    it('gives every resource a distinct human-readable title beside its name', async () => {
+      const resources = await registry.listResources();
+
+      expect(Object.fromEntries(resources.map(r => [r.uri, r.title]))).toEqual({
+        'happyfox://categories': 'Ticket Categories',
+        'happyfox://statuses': 'Ticket Statuses',
+        'happyfox://priorities': 'Ticket Priorities',
+        'happyfox://ticket-custom-fields': 'Ticket Custom Fields',
+        'happyfox://contact-custom-fields': 'Contact Custom Fields',
+        'happyfox://staff': 'Staff Members',
+        'happyfox://contact-groups': 'Contact Groups',
+        'happyfox://asset-types': 'Asset Types',
+        'happyfox://reports': 'Saved Reports',
+        'happyfox://kb-articles': 'Knowledge Base Articles (External)',
+        'happyfox://kb-internal-articles': 'Knowledge Base Articles (Internal)',
+        'happyfox://kb-sections': 'Knowledge Base Sections',
+      });
+      expect(new Set(resources.map(r => r.title)).size).toBe(resources.length);
+      for (const resource of resources) {
+        expect(Object.keys(resource).sort(), resource.uri).toEqual(['description', 'mimeType', 'name', 'title', 'uri']);
+      }
+    });
+
     it('is named in full by the server/discover instructions', async () => {
       for (const resource of await registry.listResources()) {
         expect(SERVER_INSTRUCTIONS).toContain(resource.uri);

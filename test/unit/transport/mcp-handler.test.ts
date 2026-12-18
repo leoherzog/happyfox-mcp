@@ -5,6 +5,7 @@ import { CredentialStore } from "../../../src/oauth/services/credential-store";
 import { CREDENTIAL_TTL_SECONDS } from "../../../src/oauth/types";
 import { ToolRegistry } from "../../../src/mcp/tools/registry";
 import { InsufficientScopeError } from "../../../src/types";
+import packageJson from "../../../package.json";
 import { fetchMock } from "../../helpers/fetch-mock";
 import { resetFetchMock, mockHappyFoxGet, mockRateLimitResponse } from "../../helpers/fetch-mock-helpers";
 import {
@@ -830,7 +831,6 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       "completion/complete",
       "prompts/list",
       "prompts/get",
-      "resources/templates/list",
       "resources/subscribe",
       "subscriptions/listen",
       "ping",
@@ -857,7 +857,7 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(json.error.message).toBe("Method not found: initialize (this server implements MCP 2026-07-28 only).");
       expect(json.error.data).toEqual({
         supportedVersions: ["2026-07-28"],
-        supportedMethods: ["server/discover", "tools/list", "tools/call", "resources/list", "resources/read"],
+        supportedMethods: ["server/discover", "tools/list", "tools/call", "resources/list", "resources/templates/list", "resources/read"],
       });
     });
   });
@@ -969,7 +969,53 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(json.result.supportedVersions).toEqual(["2026-07-28"]);
       expect(json.result.ttlMs).toBe(3_600_000);
       expect(json.result.cacheScope).toBe("public");
-      expect(json.result._meta["io.modelcontextprotocol/serverInfo"].name).toBe("happyfox-mcp");
+      expect(json.result._meta["io.modelcontextprotocol/serverInfo"]).toEqual({
+        name: "happyfox-mcp",
+        title: "HappyFox MCP Adapter",
+        version: packageJson.version,
+      });
+    });
+
+    it("returns an empty, publicly-cacheable resources/templates/list result", async () => {
+      const response = await send("resources/templates/list");
+
+      expect(response.status).toBe(200);
+      const json = await jsonBody(response);
+      expect(json.id).toBe(1);
+      expect(json.result.resultType).toBe("complete");
+      expect(json.result.resourceTemplates).toEqual([]);
+      expect(json.result.ttlMs).toBe(3_600_000);
+      expect(json.result.cacheScope).toBe("public");
+      expect(json.result).not.toHaveProperty("nextCursor");
+    });
+
+    it("returns HTTP 200 -32602 for a resources/templates/list cursor it never issued", async () => {
+      const response = await send("resources/templates/list", { cursor: "50" });
+
+      expect(response.status).toBe(200);
+      expect((await jsonBody(response)).error).toEqual({ code: -32602, message: "Invalid cursor" });
+    });
+
+    it("lists tools with their title and annotations, and never the handler name", async () => {
+      const json = await jsonBody(await send("tools/list"));
+      const tools = json.result.tools as Record<string, any>[];
+
+      expect(tools.length).toBeGreaterThan(0);
+      for (const tool of tools) {
+        expect(tool, tool.name).not.toHaveProperty("handler");
+        expect(typeof tool.title, tool.name).toBe("string");
+        expect(typeof tool.annotations.readOnlyHint, tool.name).toBe("boolean");
+      }
+    });
+
+    it("lists resources with their title", async () => {
+      const json = await jsonBody(await send("resources/list"));
+
+      expect(json.result.resources.find((r: { uri: string }) => r.uri === "happyfox://staff")).toMatchObject({
+        name: "Staff Members",
+        title: "Staff Members",
+        mimeType: "application/json",
+      });
     });
 
     it("returns a privately-cacheable tools/list result", async () => {
@@ -1421,6 +1467,7 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(json.result.isError).toBe(true);
       expect(json.result._meta).toMatchObject({ statusCode: 429, errorCode: "RATE_LIMIT_EXCEEDED" });
       expect(json.result.content[0].text).toMatch(/^Error: Too many tool calls/);
+      expect(json.result).not.toHaveProperty("structuredContent");
       expect(limiter.limit).toHaveBeenCalledWith({ key: "testaccount.happyfox.com" });
       expect(fetchMock.requests()).toHaveLength(0);
     });
@@ -1434,12 +1481,16 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       const json = await jsonBody(response);
       expect(json.result.isError).toBeUndefined();
       expect(fetchMock.requests()).toHaveLength(1);
+      // The HappyFox JSON, both structured and as the serialized text block.
+      expect(json.result.structuredContent).toEqual({ id: 7, subject: "Printer" });
+      expect(JSON.parse(json.result.content[0].text)).toEqual({ id: 7, subject: "Printer" });
+      expect(json.result).not.toHaveProperty("ttlMs");
     });
 
     it("does not count server/discover or the list methods", async () => {
       const limiter = { limit: vi.fn().mockResolvedValue({ success: false }) };
 
-      for (const method of ["server/discover", "tools/list", "resources/list"]) {
+      for (const method of ["server/discover", "tools/list", "resources/list", "resources/templates/list"]) {
         const response = await new McpApiHandler().fetch(
           post(createRequest(method), createMCPHeaders(method)),
           { ...env, TOOL_CALL_LIMITER: limiter },

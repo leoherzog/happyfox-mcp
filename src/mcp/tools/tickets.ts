@@ -1,4 +1,5 @@
 import { MCPTool, HappyFoxAuth } from '../../types';
+import { READ_ONLY, writes } from './annotations';
 import { HappyFoxClient } from '../../happyfox/client';
 import {
   DUE_DATE_PATTERN,
@@ -172,6 +173,10 @@ export class TicketTools {
     return [
       {
         name: 'happyfox_create_ticket',
+        title: 'Create Ticket',
+        // c-cf- values overwrite an existing contact's custom fields, and HappyFox emails the cc and bcc
+        // addresses.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: true }),
         description:
           'Create a ticket (POST /tickets/). Needs category, subject, text or html, and either client (an ' +
           'existing contact id) or name and email. Returns the created ticket, shaped like happyfox_get_ticket.',
@@ -184,6 +189,8 @@ export class TicketTools {
       },
       {
         name: 'happyfox_list_tickets',
+        title: 'List Tickets',
+        annotations: READ_ONLY,
         description:
           'List tickets one page at a time (GET /tickets/), as {page_info, data}. Each ticket\'s `id` is the ' +
           'ticket number the other ticket tools take; `display_id` (e.g. #DC00000003) is the label agents see.',
@@ -222,6 +229,8 @@ export class TicketTools {
       },
       {
         name: 'happyfox_get_ticket',
+        title: 'Get Ticket',
+        annotations: READ_ONLY,
         description: 'Get one ticket with its full update history (GET /ticket/<number>/).',
         handler: 'getTicket',
         inputSchema: {
@@ -235,6 +244,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_update_ticket_tags',
+        title: 'Update Ticket Tags',
+        // remove deletes tags. Adding a tag the ticket has, or removing one it lacks, changes nothing.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Add or remove ticket tags, leaving the others alone (POST /ticket/<number>/update_tags/). Give ' +
           'add, remove or both. HappyFox shows the acting agent\'s name on the change. Returns the updated ' +
@@ -253,6 +265,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_update_ticket_custom_fields',
+        title: 'Update Ticket Custom Fields',
+        // Overwrites the values given; sending them again leaves them as they are.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Set ticket custom field values (POST /ticket/<number>/update_custom_fields/). Takes ticket ' +
           'fields only; to set the contact\'s fields, use happyfox_update_ticket_properties.',
@@ -277,6 +292,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_move_ticket_category',
+        title: 'Move Ticket to Category',
+        // Replaces the ticket's category and can reassign it. move_note adds a note on every call.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Move a ticket to another category (POST /ticket/<number>/move/). The acting agent\'s role needs ' +
           'the permission to move tickets to another category, or HappyFox refuses. Returns {status_code, message}.',
@@ -301,6 +319,10 @@ export class TicketTools {
       },
       {
         name: 'happyfox_add_staff_reply',
+        title: 'Add Staff Reply',
+        // Adds a reply, but the same call can overwrite status, priority, assignee and fields. Emails the
+        // contact and any cc or bcc address.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: true }),
         description:
           'Reply to a ticket as an agent (POST /ticket/<number>/staff_update/). Give html or plaintext. ' +
           'HappyFox emails the reply to the ticket\'s contact only when update_customer is true; otherwise ' +
@@ -344,6 +366,10 @@ export class TicketTools {
       },
       {
         name: 'happyfox_update_ticket_properties',
+        title: 'Update Ticket Properties',
+        // Overwrites status, priority, assignee and fields. time_spent adds minutes on every call. No
+        // notification (Docs/1039 §8.1).
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Change a ticket\'s status, priority, assignee, due date, tags, time spent or custom fields without ' +
           'posting a message (POST /ticket/<number>/staff_update/). Give at least one of them. The contact is ' +
@@ -361,6 +387,10 @@ export class TicketTools {
       },
       {
         name: 'happyfox_add_private_note',
+        title: 'Add Private Note',
+        // Adds a note, but the same call can overwrite status, priority, assignee and fields. alert reaches
+        // agents of this account only.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: false }),
         description:
           'Add a private note, visible to agents only (POST /ticket/<number>/staff_pvtnote/). Give html or ' +
           'plaintext; alert notifies agents of the note. The same call can change status, priority, ' +
@@ -386,6 +416,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_forward_ticket',
+        title: 'Forward Ticket by Email',
+        // Changes no ticket data, but emails addresses outside HappyFox on every call.
+        annotations: writes({ destructive: false, idempotent: false, openWorld: true }),
         description:
           'Email a ticket to addresses outside HappyFox (POST /ticket/<number>/forward/). Returns {message}.',
         handler: 'forwardTicket',
@@ -419,6 +452,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_delete_ticket',
+        title: 'Delete Ticket',
+        // Permanent. A repeat finds no ticket and deletes nothing more.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Delete a ticket permanently (POST /ticket/<number>/delete/). Returns {deleted_ticket} with its display id.',
         handler: 'deleteTicket',
@@ -433,6 +469,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_add_contact_reply',
+        title: 'Add Contact Reply',
+        // Only adds a reply. cc and bcc take any email address.
+        annotations: writes({ destructive: false, idempotent: false, openWorld: true }),
         description:
           'Add a reply on behalf of a contact, as if the contact had written it (POST /ticket/<number>/user_reply/).',
         handler: 'addContactReply',
@@ -450,6 +489,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_subscribe_to_ticket',
+        title: 'Subscribe Agents to Ticket',
+        // Only adds subscriptions, and an agent is subscribed at most once.
+        annotations: writes({ destructive: false, idempotent: true, openWorld: false }),
         description:
           'Subscribe agents to a ticket\'s notifications (POST /ticket/<number>/subscribe/). Returns {message} ' +
           'naming the agents added.',
@@ -474,6 +516,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_unsubscribe_from_ticket',
+        title: 'Unsubscribe Agent from Ticket',
+        // Removes a subscription; nothing is left to remove on a repeat.
+        annotations: writes({ destructive: true, idempotent: true, openWorld: false }),
         description:
           'Unsubscribe an agent from a ticket\'s notifications (POST /ticket/<number>/unsubscribe/). Returns {message}.',
         handler: 'unsubscribeFromTicket',
@@ -492,6 +537,9 @@ export class TicketTools {
       },
       {
         name: 'happyfox_create_tickets_bulk',
+        title: 'Create Tickets in Bulk',
+        // As happyfox_create_ticket, for each ticket.
+        annotations: writes({ destructive: true, idempotent: false, openWorld: true }),
         description:
           `Create 1 to ${MAX_BULK_TICKETS} tickets in one request (POST /tickets/ with a list). Each ticket ` +
           'takes the fields of happyfox_create_ticket. HappyFox checks each ticket on its own and returns a ' +

@@ -144,6 +144,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://categories',
       name: 'Categories',
+      title: 'Ticket Categories',
       description:
         'Ticket categories (GET /categories/): a JSON array of {id, name, description, public, ' +
         'time_spent_mandatory, prepopulate_cc}. Tools take the numeric id wherever they ask for a ' +
@@ -157,6 +158,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://statuses',
       name: 'Statuses',
+      title: 'Ticket Statuses',
       description:
         'Ticket statuses (GET /statuses/): a JSON array of {id, name, behavior ("pending" or ' +
         '"completed"), color, order, default}. Tools take the numeric id wherever they ask for a ' +
@@ -170,6 +172,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://priorities',
       name: 'Priorities',
+      title: 'Ticket Priorities',
       description:
         'Ticket priorities (GET /priorities/): a JSON array of {id, name, order, default}. Tools take ' +
         `the numeric id wherever they ask for a priority. ${CACHED_15_MINUTES}`,
@@ -183,6 +186,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://ticket-custom-fields',
       name: 'Ticket Custom Fields',
+      title: 'Ticket Custom Fields',
       description:
         'Ticket custom field definitions (GET /ticket_custom_fields/): a JSON array of {id, name, ' +
         'type, required, choices [{id, text, dependant_fields}], categories [{category, order}], ' +
@@ -200,6 +204,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://contact-custom-fields',
       name: 'Contact Custom Fields',
+      title: 'Contact Custom Fields',
       description:
         'Contact custom field definitions (GET /user_custom_fields/): a JSON array of {id, name, type, ' +
         'required, order, choices [{id, text, dependant_fields}] or null, visible_to_staff_only, ' +
@@ -216,6 +221,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://staff',
       name: 'Staff Members',
+      title: 'Staff Members',
       description:
         'Agents (GET /staff/): a JSON array of {id, name, email, active, role {id, name}, ' +
         'is_account_admin, categories (category ids), permissions}. `active` is false for a ' +
@@ -230,6 +236,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://contact-groups',
       name: 'Contact Groups',
+      title: 'Contact Groups',
       description:
         'Contact groups (GET /contact_groups/): a JSON array of {id, name, description, ' +
         `tagged_domains}. ${CACHED_15_MINUTES} happyfox_get_contact_group reads one group, with its ` +
@@ -243,6 +250,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://asset-types',
       name: 'Asset Types',
+      title: 'Asset Types',
       description:
         'Asset types (GET /asset_types/, every page merged): a JSON array of {id, name, description, ' +
         'settings}. Tools take the numeric id wherever they ask for an asset type. ' +
@@ -256,6 +264,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://reports',
       name: 'Reports',
+      title: 'Saved Reports',
       description:
         'Reports saved under All Reports (GET /reports/, every page merged): a JSON array of {id, name, ' +
         `description}. The happyfox_get_report_* tools take the numeric id. ${CACHED_15_MINUTES}`,
@@ -268,6 +277,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://kb-articles',
       name: 'Knowledge Base Articles',
+      title: 'Knowledge Base Articles (External)',
       description:
         'Export of the external (public) knowledge base articles (GET /kb/articles/), as HappyFox sends it; ' +
         'HappyFox does not document its shape. happyfox_get_kb_article takes these article ids and reads ' +
@@ -281,6 +291,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://kb-internal-articles',
       name: 'Knowledge Base Internal Articles',
+      title: 'Knowledge Base Articles (Internal)',
       description:
         'Export of the internal (staff-only) knowledge base articles (GET /kb/internal-articles/), as ' +
         'HappyFox sends it; HappyFox does not document its shape. Internal articles cannot be read one at ' +
@@ -294,6 +305,7 @@ const SOURCES: ReferenceSource[] = [
     resource: {
       uri: 'happyfox://kb-sections',
       name: 'Knowledge Base Sections',
+      title: 'Knowledge Base Sections',
       description:
         'Export of every knowledge base section (GET /kb/sections/), as HappyFox sends it; HappyFox does ' +
         'not document its shape. happyfox_get_kb_section takes these section ids and reads one section ' +
