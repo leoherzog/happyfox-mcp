@@ -15,5 +15,6 @@ declare namespace Cloudflare {
     ALLOWED_ORIGINS?: string;
     OAUTH_KV: KVNamespace;
     CREDENTIAL_ENCRYPTION_KEY: string;
+    TOOL_CALL_LIMITER?: RateLimit;
   }
 }

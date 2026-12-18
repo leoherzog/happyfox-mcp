@@ -36,6 +36,17 @@
     }
   ],
 
+  // Rate limit for tools/call, keyed by HappyFox account host (MCP: servers MUST rate limit tool
+  // invocations). Counters are per Cloudflare location and approximate, so the limit sits well
+  // below HappyFox's own 300 POST / 500 GET a minute (Docs/1148). period may only be 10 or 60.
+  "ratelimits": [
+    {
+      "name": "TOOL_CALL_LIMITER",
+      "namespace_id": "4801",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ],
+
   // Deploys replace every plain-text variable with this block, so set them here, not in the dashboard.
   "vars": {
     // Browser origins allowed to call /mcp; `*` matches any port. A request without an Origin

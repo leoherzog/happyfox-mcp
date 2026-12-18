@@ -8,6 +8,7 @@ import {
   CredentialsRejectedError,
 } from '../../types';
 import { HappyFoxAPIError } from '../../happyfox/client';
+import { apiHostFor } from '../../happyfox/host';
 import { TicketTools } from './tickets';
 import { ContactTools } from './contacts';
 import { AssetTools } from './assets';
@@ -20,13 +21,21 @@ import {
   getRequiredScopes,
 } from '../../oauth/services/scope-enforcer';
 
+// Distinct from HappyFox's own RATE_LIMIT_EXCEEDED text, so the model can tell this server's
+// limit from HappyFox's.
+const TOOL_CALL_LIMIT_MESSAGE =
+  'Too many tool calls for this HappyFox account through this server, so wait a minute before retrying.';
+
 export class ToolRegistry {
   private tools: Map<string, MCPTool>;
   private toolHandlers: Map<string, (args: any, auth: HappyFoxAuth) => Promise<any>>;
+  private toolCallLimiter?: RateLimit;
 
-  constructor() {
+  /** @param toolCallLimiter - the TOOL_CALL_LIMITER binding; without one, tool calls are not limited */
+  constructor(toolCallLimiter?: RateLimit) {
     this.tools = new Map();
     this.toolHandlers = new Map();
+    this.toolCallLimiter = toolCallLimiter;
 
     this.registerToolModule(new TicketTools());
     this.registerToolModule(new ContactTools());
@@ -37,10 +46,11 @@ export class ToolRegistry {
   }
 
   private registerToolModule(module: any) {
-    const tools = module.getTools();
-    for (const tool of tools) {
+    const tools: Array<MCPTool & { handler: string }> = module.getTools();
+    // The handler name is internal: tools/list returns only the Tool definition.
+    for (const { handler, ...tool } of tools) {
       this.tools.set(tool.name, tool);
-      this.toolHandlers.set(tool.name, module[tool.handler].bind(module));
+      this.toolHandlers.set(tool.name, module[handler].bind(module));
     }
   }
 
@@ -50,7 +60,7 @@ export class ToolRegistry {
   }
 
   /**
-   * Call a tool with scope enforcement and staff_id injection.
+   * Call a tool with scope enforcement, rate limiting and staff_id injection.
    * @throws CredentialsRejectedError when HappyFox answers 401; every other failure is a ToolExecutionError
    */
   async callToolWithAuth(name: string, args: any, authContext: AuthContext): Promise<any> {
@@ -63,10 +73,14 @@ export class ToolRegistry {
     // WWW-Authenticate so the client can step up.
     const requiredScopes = getRequiredScopes(name) ?? [];
     if (!requiredScopes.some(scope => authContext.scopes.includes(scope))) {
-      throw new InsufficientScopeError(
-        `Insufficient scope. Tool '${name}' requires scope: ${requiredScopes.join(' or ')}`,
-        requiredScopes
-      );
+      const needed = requiredScopes.length > 0 ? `requires ${requiredScopes.join(' or ')}` : 'is granted by no scope';
+      throw new InsufficientScopeError(`Insufficient scope: tool '${name}' ${needed}.`, requiredScopes);
+    }
+
+    // Before any HappyFox request, so one looping client cannot exhaust the account's or the
+    // key's HappyFox limit (Docs/1148), which then answers 429 to every request.
+    if (!(await this.withinToolCallLimit(authContext))) {
+      throw new ToolExecutionError(TOOL_CALL_LIMIT_MESSAGE, 429, 'RATE_LIMIT_EXCEEDED');
     }
 
     const enrichedArgs = injectStaffId(name, args, authContext.staffId);
@@ -83,6 +97,21 @@ export class ToolRegistry {
         throw new ToolExecutionError(error.message, error.statusCode, error.code);
       }
       throw new ToolExecutionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * One tool call against the limit for the caller's HappyFox account, which every grant on that
+   * account shares. Fails open: a missing binding or a limiter error lets the call through.
+   */
+  private async withinToolCallLimit(authContext: AuthContext): Promise<boolean> {
+    if (!this.toolCallLimiter) return true;
+    try {
+      const { success } = await this.toolCallLimiter.limit({ key: apiHostFor(authContext.credentials) });
+      return success;
+    } catch (error) {
+      console.error('Tool call rate limiter failed; allowing the call:', error);
+      return true;
     }
   }
 }

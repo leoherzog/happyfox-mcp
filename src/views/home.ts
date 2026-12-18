@@ -2,8 +2,9 @@
  * Home Page View
  *
  * Renders the read-only landing page served at `/`. Explains what this server
- * is and how to connect an MCP client to it. Uses Pico CSS v2 for styling,
- * matching the OAuth consent page.
+ * is and how to connect an MCP client to it. Uses femto 3 for styling,
+ * matching the OAuth consent page. The page follows the visitor's light or
+ * dark color scheme, so its own rules take every color from a --femto-* token.
  */
 
 import { MCP_PROTOCOL_VERSION } from '../types';
@@ -34,14 +35,15 @@ export function renderHomePage(origin: string): string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>HappyFox MCP Adapter</title>
   <meta name="description" content="A Model Context Protocol server that connects MCP clients to the HappyFox helpdesk API.">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3/dist/femto.min.css">
   <style>
-    :root { --pico-font-size: 16px; }
+    :root { --femto-font-size: 100%; }
     header.page-header { text-align: center; margin-bottom: 2rem; }
     .endpoint { display: block; padding: 0.75rem 1rem; text-align: center; word-break: break-all; }
-    .muted { opacity: 0.8; font-size: 0.875rem; }
+    .muted { color: var(--femto-muted-color); font-size: 0.875rem; }
     td code, li code { white-space: nowrap; }
   </style>
 </head>
@@ -67,7 +69,7 @@ export function renderHomePage(origin: string): string {
         </li>
         <li>
           Your client registers itself and sends you here to sign in. Enter your HappyFox
-          details on the consent screen and approve the access you want to grant.
+          details on the consent screen to approve the access it requests, or deny it.
         </li>
         <li>
           That's it &mdash; ask your assistant to search tickets, reply to a customer, or look up
@@ -96,13 +98,15 @@ export function renderHomePage(origin: string): string {
       <p class="muted">
         The API key and auth code open the whole HappyFox account, not just your own work. Your agent ID
         is a default attribution, not a permission boundary: the assistant may name another agent's ID
-        for a call, and HappyFox then applies that agent's role. Grant only the scopes you need.
+        for a call, and HappyFox then applies that agent's role. Connect only a client you trust with
+        every scope it requests.
       </p>
     </section>
 
     <section>
       <h2>Access scopes</h2>
-      <p>You choose which of these to grant when you connect:</p>
+      <p>Your MCP client chooses which of these to request when it connects. The consent screen lists
+        them, and you can deny the request.</p>
       <table>
         <thead>
           <tr><th scope="col">Scope</th><th scope="col">Allows</th></tr>
@@ -147,24 +151,26 @@ export function renderHomePage(origin: string): string {
 
     <section>
       <h2>Endpoints</h2>
-      <table>
-        <thead>
-          <tr><th scope="col">Path</th><th scope="col">Purpose</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><code>/mcp</code></td><td>MCP Streamable HTTP endpoint (POST, Bearer token required)</td></tr>
-          <tr><td><code>/authorize</code></td><td>OAuth authorization and consent screen</td></tr>
-          <tr><td><code>/oauth/token</code></td><td>OAuth token exchange</td></tr>
-          <tr>
-            <td><code><a href="${base}/.well-known/oauth-authorization-server">/.well-known/oauth-authorization-server</a></code></td>
-            <td>Authorization server metadata (RFC 8414)</td>
-          </tr>
-          <tr>
-            <td><code><a href="${base}/.well-known/oauth-protected-resource/mcp">/.well-known/oauth-protected-resource/mcp</a></code></td>
-            <td>Protected resource metadata (RFC 9728)</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="overflow-auto" tabindex="0" role="region" aria-label="Endpoints">
+        <table>
+          <thead>
+            <tr><th scope="col">Path</th><th scope="col">Purpose</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>/mcp</code></td><td>MCP Streamable HTTP endpoint (POST, Bearer token required)</td></tr>
+            <tr><td><code>/authorize</code></td><td>OAuth authorization and consent screen</td></tr>
+            <tr><td><code>/oauth/token</code></td><td>OAuth token exchange</td></tr>
+            <tr>
+              <td><code><a href="${base}/.well-known/oauth-authorization-server">/.well-known/oauth-authorization-server</a></code></td>
+              <td>Authorization server metadata (RFC 8414)</td>
+            </tr>
+            <tr>
+              <td><code><a href="${base}/.well-known/oauth-protected-resource/mcp">/.well-known/oauth-protected-resource/mcp</a></code></td>
+              <td>Protected resource metadata (RFC 9728)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section>
@@ -183,8 +189,8 @@ export function renderHomePage(origin: string): string {
       </ul>
     </section>
 
-    <footer class="muted">
-      <p>This page is informational only. All functionality is exposed through the MCP endpoint above.</p>
+    <footer>
+      <p class="muted">This page is informational only. All functionality is exposed through the MCP endpoint above.</p>
     </footer>
   </main>
 </body>

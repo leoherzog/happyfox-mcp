@@ -347,15 +347,115 @@ describe("ToolRegistry", () => {
       } catch (error) {
         expect(error).toBeInstanceOf(InsufficientScopeError);
         expect(error).not.toBeInstanceOf(ToolExecutionError);
-        expect((error as InsufficientScopeError).message).toContain("Insufficient scope");
+        expect((error as InsufficientScopeError).message).toBe(
+          "Insufficient scope: tool 'happyfox_delete_ticket' requires happyfox:admin."
+        );
         // The transport puts these in the WWW-Authenticate scope="" parameter.
         expect((error as InsufficientScopeError).requiredScopes).toEqual(["happyfox:admin"]);
       }
+    });
+
+    it("denies a registered tool that no scope grants to every caller, naming no scope", async () => {
+      // TOOL_SCOPE_MAP covers every real tool, so register one it lacks.
+      const handler = vi.fn();
+      (registry as any).toolHandlers.set("happyfox_unmapped", handler);
+
+      const promise = registry.callToolWithAuth("happyfox_unmapped", {}, testAuthContext);
+
+      await expect(promise).rejects.toBeInstanceOf(InsufficientScopeError);
+      await expect(promise).rejects.toThrow("Insufficient scope: tool 'happyfox_unmapped' is granted by no scope.");
+      await expect(promise).rejects.toMatchObject({ requiredScopes: [] });
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    describe("tool call rate limit", () => {
+      const okResponse = () => new Response(JSON.stringify({ id: 7 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+
+      function fakeLimiter(outcome: { success: boolean } | Error) {
+        return {
+          limit: outcome instanceof Error
+            ? vi.fn().mockRejectedValue(outcome)
+            : vi.fn().mockResolvedValue(outcome)
+        };
+      }
+
+      it("runs the tool when the limiter allows the call", async () => {
+        mockFetch.mockResolvedValue(okResponse());
+        const limiter = fakeLimiter({ success: true });
+        const limited = new ToolRegistry(limiter as unknown as RateLimit);
+
+        await expect(limited.callToolWithAuth("happyfox_get_ticket", { ticket_id: "7" }, testAuthContext))
+          .resolves.toEqual({ id: 7 });
+        expect(limiter.limit).toHaveBeenCalledTimes(1);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+
+      it("refuses the call with RATE_LIMIT_EXCEEDED and sends nothing to HappyFox when over the limit", async () => {
+        const limiter = fakeLimiter({ success: false });
+        const limited = new ToolRegistry(limiter as unknown as RateLimit);
+
+        const promise = limited.callToolWithAuth("happyfox_add_staff_reply", { ticket_id: "7", plaintext: "Hi" }, testAuthContext);
+
+        await expect(promise).rejects.toBeInstanceOf(ToolExecutionError);
+        await expect(promise).rejects.toMatchObject({ statusCode: 429, errorCode: "RATE_LIMIT_EXCEEDED" });
+        // One sentence, distinct from HappyFox's own rate limit text.
+        await expect(promise).rejects.toThrow(/^Too many tool calls for this HappyFox account[^.]*\.$/);
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["the account subdomain", testAuth, "testaccount.happyfox.com"],
+        ["the EU host", { ...testAuth, region: "eu" as const }, "testaccount.happyfox.net"],
+        ["the custom domain", { ...testAuth, apiHost: "support.example.com" }, "support.example.com"],
+      ])("keys the limit by %s, which every grant on the account shares", async (_label, credentials, key) => {
+        const limiter = fakeLimiter({ success: false });
+        const limited = new ToolRegistry(limiter as unknown as RateLimit);
+
+        await expect(limited.callToolWithAuth("happyfox_list_tickets", {}, { ...testAuthContext, credentials }))
+          .rejects.toMatchObject({ errorCode: "RATE_LIMIT_EXCEEDED" });
+        expect(limiter.limit).toHaveBeenCalledWith({ key });
+      });
+
+      it("checks the scope before counting a call against the limit", async () => {
+        const limiter = fakeLimiter({ success: true });
+        const limited = new ToolRegistry(limiter as unknown as RateLimit);
+
+        await expect(limited.callToolWithAuth("happyfox_delete_ticket", { ticket_id: "7" }, { ...testAuthContext, scopes: ["happyfox:read"] }))
+          .rejects.toBeInstanceOf(InsufficientScopeError);
+        expect(limiter.limit).not.toHaveBeenCalled();
+      });
+
+      it("fails open when no limiter is bound", async () => {
+        mockFetch.mockResolvedValue(okResponse());
+
+        await expect(new ToolRegistry().callToolWithAuth("happyfox_get_ticket", { ticket_id: "7" }, testAuthContext))
+          .resolves.toEqual({ id: 7 });
+      });
+
+      it("fails open when the limiter throws", async () => {
+        mockFetch.mockResolvedValue(okResponse());
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        const limited = new ToolRegistry(fakeLimiter(new Error("limiter unavailable")) as unknown as RateLimit);
+
+        await expect(limited.callToolWithAuth("happyfox_get_ticket", { ticket_id: "7" }, testAuthContext))
+          .resolves.toEqual({ id: 7 });
+        expect(error).toHaveBeenCalled();
+        error.mockRestore();
+      });
     });
   });
 
   describe("tool registration", () => {
     const registered = (): MCPTool[] => Array.from((registry as any).tools.values());
+
+    it("stores each tool without its internal handler name", async () => {
+      for (const tool of await registry.listTools(allScopes)) {
+        expect(tool, tool.name).not.toHaveProperty("handler");
+      }
+    });
 
     it("gives every registered tool a scope, so none is invisible", () => {
       for (const tool of registered()) {

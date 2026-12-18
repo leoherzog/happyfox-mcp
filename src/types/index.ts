@@ -15,6 +15,7 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   OAUTH_KV: KVNamespace;              // KV namespace for OAuth credential storage
   CREDENTIAL_ENCRYPTION_KEY: string;  // 32-byte base64 key for AES-256-GCM
+  TOOL_CALL_LIMITER?: RateLimit;      // tools/call limit per HappyFox account; absent means unlimited
 }
 
 // ---------------------------------------------------------------------------

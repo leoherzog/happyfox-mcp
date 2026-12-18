@@ -40,6 +40,9 @@ function isMCPError(value: unknown): value is MCPError {
     typeof (value as MCPError).code === 'number' && typeof (value as MCPError).message === 'string';
 }
 
+/** A cursor this server issues: a start index in canonical decimal, with no sign or leading zero. */
+const CURSOR_PATTERN = /^(0|[1-9][0-9]*)$/;
+
 /**
  * MCP 2026-07-28 protocol layer: stateless, no handshake, no sessions.
  *
@@ -51,9 +54,10 @@ export class MCPServer {
   private toolRegistry: ToolRegistry;
   private resourceRegistry: ResourceRegistry;
 
-  constructor(authContext: AuthContext) {
+  /** @param toolCallLimiter - the TOOL_CALL_LIMITER binding, passed to the tool registry */
+  constructor(authContext: AuthContext, toolCallLimiter?: RateLimit) {
     this.authContext = authContext;
-    this.toolRegistry = new ToolRegistry();
+    this.toolRegistry = new ToolRegistry(toolCallLimiter);
     this.resourceRegistry = new ResourceRegistry();
   }
 
@@ -126,15 +130,17 @@ export class MCPServer {
     };
   }
 
-  /** Cursor is a decimal start index; pages are 50 items. */
-  private paginate<T>(items: T[], cursor: string | undefined): { page: T[]; nextCursor?: string } {
+  /**
+   * Cursor is a decimal start index; pages are 50 items. Only a cursor this server could have
+   * issued for the list is accepted: a string in CURSOR_PATTERN no greater than the list length.
+   */
+  private paginate<T>(items: T[], cursor: unknown): { page: T[]; nextCursor?: string } {
     let startIndex = 0;
     if (cursor !== undefined) {
-      const parsed = parseInt(cursor, 10);
-      if (isNaN(parsed) || parsed < 0 || !Number.isInteger(parsed)) {
-        throw this.createError(INVALID_PARAMS, 'Invalid cursor: must be a non-negative integer');
+      if (typeof cursor !== 'string' || !CURSOR_PATTERN.test(cursor) || Number(cursor) > items.length) {
+        throw this.createError(INVALID_PARAMS, 'Invalid cursor');
       }
-      startIndex = parsed;
+      startIndex = Number(cursor);
     }
 
     const endIndex = Math.min(startIndex + 50, items.length);
@@ -170,10 +176,7 @@ export class MCPServer {
       .slice()
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    const { page, nextCursor } = this.paginate(
-      allTools,
-      request.params.cursor as string | undefined
-    );
+    const { page, nextCursor } = this.paginate(allTools, request.params.cursor);
 
     return this.success<ListToolsResult>(request, {
       tools: page,
@@ -191,10 +194,16 @@ export class MCPServer {
       throw this.createError(INVALID_PARAMS, 'Missing required parameter: name');
     }
 
+    // CallToolRequest allows only an object here; null, arrays and scalars are a malformed request,
+    // not tool input, so no handler may see them. The transport refuses them first (HTTP 400).
+    if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+      throw this.createError(INVALID_PARAMS, 'Invalid params: params.arguments must be an object.');
+    }
+
     try {
       const result = await this.toolRegistry.callToolWithAuth(
         name as string,
-        args || {},
+        args ?? {},
         this.authContext
       );
 
@@ -256,10 +265,7 @@ export class MCPServer {
       ? await this.resourceRegistry.listResources()
       : [];
 
-    const { page, nextCursor } = this.paginate(
-      allResources,
-      request.params.cursor as string | undefined
-    );
+    const { page, nextCursor } = this.paginate(allResources, request.params.cursor);
 
     return this.success<ListResourcesResult>(request, {
       resources: page,
@@ -281,7 +287,7 @@ export class MCPServer {
     // resource does not exist); the transport answers 403 + challenge.
     if (!this.authContext.scopes.includes('happyfox:read')) {
       throw new InsufficientScopeError(
-        'Insufficient scope. Resource access requires happyfox:read.',
+        'Insufficient scope: reading a resource requires happyfox:read.',
         ['happyfox:read']
       );
     }
@@ -305,10 +311,12 @@ export class MCPServer {
         if (error.statusCode === 401) {
           throw new CredentialsRejectedError(error.message);
         }
-        throw this.createError(INTERNAL_ERROR, `Could not read ${uri} from HappyFox: ${error.message}`, {
+        // One sentence; HappyFox's own text, which can run to several, goes in data.detail.
+        throw this.createError(INTERNAL_ERROR, `Could not read ${uri} from HappyFox (${error.code}).`, {
           uri,
           statusCode: error.statusCode,
-          errorCode: error.code
+          errorCode: error.code,
+          detail: error.message
         });
       }
       throw error;

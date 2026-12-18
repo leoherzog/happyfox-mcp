@@ -188,9 +188,32 @@ describe("MCPServer", () => {
       expect(result.result?.cacheScope).toBe("private");
     });
 
-    it("handles a cursor for pagination", async () => {
-      const result = await server.handleRequest(req("tools/list", { cursor: "50" }));
-      expect(result.result?.tools).toBeDefined();
+    it("pages with the nextCursor it issued", async () => {
+      const paged = new MCPServer(testAuthContext);
+      const tools = Array.from({ length: 60 }, (_, i) => ({
+        name: `tool_${String(i).padStart(2, "0")}`,
+        description: "d",
+        inputSchema: { type: "object", properties: {} },
+      }));
+      vi.spyOn((paged as any).toolRegistry, "listTools").mockResolvedValue(tools);
+
+      const first = await paged.handleRequest(req("tools/list"));
+      expect(first.result?.tools).toHaveLength(50);
+      expect(first.result?.nextCursor).toBe("50");
+
+      const second = await paged.handleRequest(req("tools/list", { cursor: first.result?.nextCursor }));
+      expect((second.result?.tools as { name: string }[]).map(t => t.name)).toEqual(
+        tools.slice(50).map(t => t.name)
+      );
+      expect(second.result).not.toHaveProperty("nextCursor");
+    });
+
+    it("accepts a cursor equal to the list length as an empty last page", async () => {
+      const all = (await server.handleRequest(req("tools/list"))).result?.tools as unknown[];
+      const result = await server.handleRequest(req("tools/list", { cursor: String(all.length) }));
+
+      expect(result.error).toBeUndefined();
+      expect(result.result?.tools).toEqual([]);
     });
 
     it("rejects an invalid cursor", async () => {
@@ -198,6 +221,44 @@ describe("MCPServer", () => {
 
       expect(result.error?.code).toBe(-32602);
       expect(result.error?.message).toContain("Invalid cursor");
+    });
+
+    // The server only ever issues String(endIndex), so anything else is a cursor it never issued.
+    it.each([
+      ["a trailing suffix", "5abc"],
+      ["a fraction", "1.5"],
+      ["an exponent", "1e2"],
+      ["leading whitespace", " 5"],
+      ["a leading zero", "05"],
+      ["a sign", "-1"],
+      ["a hex literal", "0x10"],
+      ["an empty string", ""],
+      ["an index past the end", "999999"],
+      ["an index past the 43 tools", "50"],
+      ["a JSON number", 50],
+      ["null", null],
+      ["an array", ["5"]],
+    ])("rejects a cursor with %s (%j) with -32602", async (_label, cursor) => {
+      const result = await server.handleRequest(req("tools/list", { cursor }));
+
+      expect(result.error?.code).toBe(-32602);
+      expect(result.error?.message).toBe("Invalid cursor");
+      expect(result.result).toBeUndefined();
+    });
+
+    it("lists each tool with only Tool members, never the internal handler name", async () => {
+      const admin = new MCPServer({ ...testAuthContext, scopes: ["happyfox:read", "happyfox:write", "happyfox:admin"] });
+      const allowed = ["name", "title", "description", "icons", "inputSchema", "outputSchema", "annotations", "_meta"];
+
+      const tools = (await admin.handleRequest(req("tools/list"))).result?.tools as Record<string, unknown>[];
+
+      expect(tools.length).toBeGreaterThan(0);
+      for (const tool of tools) {
+        expect(tool).not.toHaveProperty("handler");
+        for (const key of Object.keys(tool)) {
+          expect(allowed, `${tool.name}.${key}`).toContain(key);
+        }
+      }
     });
 
     it("includes nextCursor when more items exist", async () => {
@@ -265,6 +326,50 @@ describe("MCPServer", () => {
 
       expect(result.error?.code).toBe(-32602);
       expect(result.error?.message).toContain("Missing required parameter: name");
+    });
+
+    // CallToolRequestParams.arguments is an optional object; anything else is a malformed request.
+    it.each([
+      ["a string", "x"],
+      ["an array", [1]],
+      ["a number", 5],
+      ["zero", 0],
+      ["a boolean", true],
+      ["false", false],
+      ["an empty string", ""],
+      ["null", null],
+    ])("rejects arguments that are %s with -32602 before any tool runs", async (_label, args) => {
+      const guarded = new MCPServer(testAuthContext);
+      const call = vi.spyOn((guarded as any).toolRegistry, "callToolWithAuth");
+
+      const result = await guarded.handleRequest(req("tools/call", { name: "happyfox_list_tickets", arguments: args }));
+
+      expect(result.error).toEqual({ code: -32602, message: "Invalid params: params.arguments must be an object." });
+      expect(result.result).toBeUndefined();
+      expect(call).not.toHaveBeenCalled();
+    });
+
+    it("dispatches absent arguments as an empty object", async () => {
+      const okServer = new MCPServer(testAuthContext);
+      const call = vi.spyOn((okServer as any).toolRegistry, "callToolWithAuth").mockResolvedValue("done");
+
+      const result = await okServer.handleRequest(req("tools/call", { name: "happyfox_list_tickets" }));
+
+      expect(result.error).toBeUndefined();
+      expect(call).toHaveBeenCalledWith("happyfox_list_tickets", {}, testAuthContext);
+    });
+
+    it("passes the tool call limiter to the tool registry", async () => {
+      const limiter = { limit: vi.fn().mockResolvedValue({ success: false }) };
+      const limited = new MCPServer(testAuthContext, limiter as unknown as RateLimit);
+
+      const result = await limited.handleRequest(
+        req("tools/call", { name: "happyfox_list_tickets", arguments: {} })
+      );
+
+      expect(limiter.limit).toHaveBeenCalledWith({ key: "testaccount.happyfox.com" });
+      expect(result.result?.isError).toBe(true);
+      expect(result.result?._meta).toMatchObject({ statusCode: 429, errorCode: "RATE_LIMIT_EXCEEDED" });
     });
 
     it("returns a protocol error for an unknown tool", async () => {
@@ -407,6 +512,21 @@ describe("MCPServer", () => {
       expect(result.result?.resources).toBeDefined();
     });
 
+    it.each(["50abc", "1.5", "13", 0])("rejects the cursor %j, which it never issues for 12 resources", async (cursor) => {
+      const result = await server.handleRequest(req("resources/list", { cursor }));
+
+      expect(result.error?.code).toBe(-32602);
+      expect(result.error?.message).toBe("Invalid cursor");
+    });
+
+    it("accepts cursor \"0\" on the empty list a caller without happyfox:read sees", async () => {
+      const unscoped = new MCPServer({ ...testAuthContext, scopes: [] });
+      const result = await unscoped.handleRequest(req("resources/list", { cursor: "0" }));
+
+      expect(result.error).toBeUndefined();
+      expect(result.result?.resources).toEqual([]);
+    });
+
     it("returns an empty list - never an error - for a caller without happyfox:read", async () => {
       const unscoped = new MCPServer({ ...testAuthContext, scopes: [] });
       const result = await unscoped.handleRequest(req("resources/list"));
@@ -452,7 +572,10 @@ describe("MCPServer", () => {
       // The transport turns this into HTTP 403 + WWW-Authenticate insufficient_scope.
       const promise = unscoped.handleRequest(req("resources/read", { uri: "happyfox://categories" }));
       await expect(promise).rejects.toBeInstanceOf(InsufficientScopeError);
-      await expect(promise).rejects.toMatchObject({ requiredScopes: ["happyfox:read"] });
+      await expect(promise).rejects.toMatchObject({
+        requiredScopes: ["happyfox:read"],
+        message: "Insufficient scope: reading a resource requires happyfox:read.",
+      });
     });
 
     it("returns a complete, privately-cacheable result on success", async () => {
@@ -534,10 +657,11 @@ describe("MCPServer", () => {
       // What the transport sends: JSON.stringify drops an Error's non-enumerable message.
       const wire = JSON.parse(JSON.stringify(result));
 
+      // One sentence naming the code; HappyFox's own text, however long, is data.detail.
       expect(wire.error).toEqual({
         code: -32603,
-        message: `Could not read happyfox://categories from HappyFox: ${message}`,
-        data: { uri: "happyfox://categories", statusCode, errorCode: code }
+        message: `Could not read happyfox://categories from HappyFox (${code}).`,
+        data: { uri: "happyfox://categories", statusCode, errorCode: code, detail: message }
       });
       expect(wire.id).toBe(1);
       expect(wire.result).toBeUndefined();

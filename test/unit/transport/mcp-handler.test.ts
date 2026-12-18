@@ -3,6 +3,8 @@ import { env } from "cloudflare:workers";
 import { McpApiHandler } from "../../../src/index";
 import { CredentialStore } from "../../../src/oauth/services/credential-store";
 import { CREDENTIAL_TTL_SECONDS } from "../../../src/oauth/types";
+import { ToolRegistry } from "../../../src/mcp/tools/registry";
+import { InsufficientScopeError } from "../../../src/types";
 import { fetchMock } from "../../helpers/fetch-mock";
 import { resetFetchMock, mockHappyFoxGet, mockRateLimitResponse } from "../../helpers/fetch-mock-helpers";
 import {
@@ -18,10 +20,10 @@ import {
 /**
  * MCP 2026-07-28 Streamable HTTP transport validation.
  *
- * `/mcp` sits behind @cloudflare/workers-oauth-provider, which answers 401 before
- * McpApiHandler ever runs - so an integration test through `exports.default.fetch`
- * can never reach this pipeline. The handler is therefore driven directly with a
- * synthetic `ctx.props` and KV-seeded credentials.
+ * `/mcp` sits behind @cloudflare/workers-oauth-provider, which answers 401 to a request
+ * without a valid token before McpApiHandler runs, so an integration test reaches this
+ * pipeline only after completing consent and the code exchange. The handler is therefore
+ * driven directly with a synthetic `ctx.props` and KV-seeded credentials.
  */
 
 const TOKEN_ID = "test-token-id";
@@ -129,6 +131,21 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
 
       expect([200, 204]).toContain(response.status);
       expect(response.headers.get("Access-Control-Allow-Methods")).toBe("POST, OPTIONS");
+    });
+
+    it("allows the extra headers a preflight asks for", async () => {
+      const response = await new McpApiHandler().fetch(
+        new Request("https://worker.test/mcp", {
+          method: "OPTIONS",
+          headers: { Origin: "http://localhost:3000", "Access-Control-Request-Headers": "mcp-method, x-trace-id" },
+        }),
+        env,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(204);
+      expect(response.headers.get("Access-Control-Allow-Headers")).toContain("Mcp-Name");
+      expect(response.headers.get("Access-Control-Allow-Headers")).toContain("x-trace-id");
     });
   });
 
@@ -259,6 +276,86 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(response.status).toBe(400);
       expect((await jsonBody(response)).id).toBe(99);
     });
+
+    /** A server/discover body whose id is the literal JSON text given, not a parsed number. */
+    function rawIdBody(idLiteral: string): string {
+      return JSON.stringify(createRequest("server/discover", {}, { id: 424242 })).replace('"id":424242', `"id":${idLiteral}`);
+    }
+
+    it.each(["9007199254740993", "-9007199254740993", "1e400", "1e20"])(
+      "treats the id %s, which parsing may round, as unreadable: 400 -32600 with no id",
+      async (idLiteral) => {
+        const response = await new McpApiHandler().fetch(
+          post(rawIdBody(idLiteral), createMCPHeaders("server/discover")),
+          env,
+          testCtx as any
+        );
+
+        expect(response.status).toBe(400);
+        const text = await response.text();
+        const json = JSON.parse(text);
+        expect(json.error.code).toBe(-32600);
+        // Never a rounded number, and never null (1e400 parses to Infinity, which serializes as null).
+        expect("id" in json).toBe(false);
+        expect(text).not.toContain("null");
+      }
+    );
+
+    // Parsing rounds each of these to an integer (1, 4503599627370496, 9007199254740990, 1, 100),
+    // so only the source text shows the id is not written as one.
+    it.each(["1.00000000000000001", "4503599627370496.5", "9007199254740990.5", "1.0", "1E2"])(
+      "refuses the id %s, which parses to an integer it does not echo, with 400 -32600 and no id",
+      async (idLiteral) => {
+        const response = await new McpApiHandler().fetch(
+          post(rawIdBody(idLiteral), createMCPHeaders("server/discover")),
+          env,
+          testCtx as any
+        );
+
+        // Never dispatched: server/discover would answer 200 with a result.
+        expect(response.status).toBe(400);
+        const json = await jsonBody(response);
+        expect(json.error.code).toBe(-32600);
+        expect(json.error.message).toBe(
+          "Invalid Request: a numeric id must be an integer, written without a fraction or exponent, no larger than 2^53 - 1 in magnitude."
+        );
+        expect(json.result).toBeUndefined();
+        expect("id" in json).toBe(false);
+      }
+    );
+
+    it("reads the source of the top-level id only, not of an id nested in params", async () => {
+      const body = JSON.stringify(createRequest("server/discover", { extra: { id: 424243 } }, { id: 7 }))
+        .replace("424243", "1.00000000000000001");
+      const response = await new McpApiHandler().fetch(
+        post(body, createMCPHeaders("server/discover")),
+        env,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(200);
+      expect((await jsonBody(response)).id).toBe(7);
+    });
+
+    it("rejects a fractional id with 400 -32600 and echoes it, since it was read exactly", async () => {
+      const response = await send("server/discover", {}, {}, { id: 1.5 });
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32600);
+      expect(json.id).toBe(1.5);
+    });
+
+    it("accepts and echoes the largest safe integer id", async () => {
+      const response = await new McpApiHandler().fetch(
+        post(rawIdBody("9007199254740991"), createMCPHeaders("server/discover")),
+        env,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('"id":9007199254740991');
+    });
   });
 
   describe("notifications", () => {
@@ -343,6 +440,27 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
 
       expect(response.status).toBe(400);
       expect((await jsonBody(response)).error.code).toBe(-32020);
+    });
+
+    it("returns 400 -32020 for a header value with characters outside 0x20-0x7E, even one equal to the body", async () => {
+      // Headers accepts the Latin-1 character; a raw value may still not carry it.
+      const response = await send("tools/list\u00e9", {}, { mcpMethod: "tools/list\u00e9" });
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32020);
+      expect(json.error.message).toBe("Header mismatch: Mcp-Method header contains invalid characters.");
+      expect(json.id).toBe(1);
+    });
+
+    it("names a missing header and the supported version in one sentence", async () => {
+      const headers = createMCPHeaders("tools/list");
+      delete headers["Mcp-Method"];
+      const response = await new McpApiHandler().fetch(post(createRequest("tools/list"), headers), env, testCtx as any);
+
+      expect((await jsonBody(response)).error.message).toBe(
+        "Header mismatch: Mcp-Method header is required (this server implements MCP 2026-07-28 only)."
+      );
     });
   });
 
@@ -437,6 +555,58 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
         supported: ["2026-07-28"],
         requested: "2025-11-25",
       });
+      expect(json.error.message).toBe(
+        "Unsupported protocol version: 2025-11-25 (this server implements MCP 2026-07-28 only)."
+      );
+    });
+
+    // A client of another revision may follow other header or body rules; it still learns
+    // what this server supports.
+    it("answers an unsupported version with -32022 before checking Mcp-Method", async () => {
+      const headers = createMCPHeaders("tools/list", {}, { protocolVersion: "2099-01-01" });
+      delete headers["Mcp-Method"];
+      const response = await new McpApiHandler().fetch(
+        post(createRequest("tools/list", {}, { metaProtocolVersion: "2099-01-01" }), headers),
+        env,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32022);
+      expect(json.error.data).toEqual({ supported: ["2026-07-28"], requested: "2099-01-01" });
+      expect(json.id).toBe(1);
+    });
+
+    it("answers an unsupported version with -32022 before checking params", async () => {
+      const response = await new McpApiHandler().fetch(
+        post({ jsonrpc: "2.0", id: 1, method: "tools/list" }, createMCPHeaders("tools/list", {}, { protocolVersion: "2099-01-01" })),
+        env,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32022);
+      expect(json.error.data).toEqual({ supported: ["2026-07-28"], requested: "2099-01-01" });
+    });
+
+    it("keeps -32020 when an unsupported header disagrees with the _meta version", async () => {
+      const response = await send("tools/list", {}, { protocolVersion: "2099-01-01" });
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32020);
+      expect(json.error.message).toContain("does not match body value");
+    });
+
+    it("returns 400 -32020 for a protocol version header with invalid characters", async () => {
+      const response = await send("tools/list", {}, { protocolVersion: "2026-07-28\u00e9" });
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32020);
+      expect(json.error.message).toBe("Header mismatch: MCP-Protocol-Version header contains invalid characters.");
     });
 
     it("returns 400 -32602 when clientCapabilities is missing", async () => {
@@ -574,6 +744,83 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       const response = await send("tools/list", {}, { mcpName: "irrelevant" });
       expect(response.status).toBe(200);
     });
+
+    it("returns 400 -32020 for a raw non-ASCII Mcp-Name that equals params.name", async () => {
+      const response = await send("tools/call", { name: "caf\u00e9", arguments: {} }, { mcpName: "caf\u00e9" });
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32020);
+      expect(json.error.message).toBe("Header mismatch: Mcp-Name header contains invalid characters.");
+    });
+
+    it("accepts the same non-ASCII name sentinel-encoded", async () => {
+      const response = await send("tools/call", { name: "caf\u00e9", arguments: {} }, { mcpName: base64Sentinel("caf\u00e9") });
+
+      // Reaches the protocol layer: the tool is unknown, the header is fine.
+      expect(response.status).toBe(200);
+      expect((await jsonBody(response)).error.code).toBe(-32602);
+    });
+
+    it("returns 400 -32020 for a sentinel whose bytes are not UTF-8", async () => {
+      const response = await send(
+        "tools/call",
+        { name: "happyfox_list_tickets", arguments: {} },
+        { mcpName: "=?base64?/w==?=" }
+      );
+
+      expect(response.status).toBe(400);
+      expect((await jsonBody(response)).error.code).toBe(-32020);
+    });
+  });
+
+  describe("tools/call params.arguments", () => {
+    beforeEach(() => {
+      resetFetchMock();
+    });
+
+    it.each([
+      ["a string", "x"],
+      ["an array", [1]],
+      ["an empty array", []],
+      ["a number", 5],
+      ["a boolean", true],
+      ["null", null],
+    ])("returns 400 -32602 with the id when arguments is %s, and calls no tool", async (_label, args) => {
+      const response = await send(
+        "tools/call",
+        { name: "happyfox_list_contacts", arguments: args },
+        {},
+        { id: "call-7" }
+      );
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error).toEqual({ code: -32602, message: "Invalid params: params.arguments must be an object." });
+      expect(json.id).toBe("call-7");
+      expect(fetchMock.requests()).toHaveLength(0);
+    });
+
+    it("checks Mcp-Name first, so a header mismatch is still -32020", async () => {
+      const response = await send("tools/call", { name: "happyfox_list_contacts", arguments: "x" }, { mcpName: "other" });
+
+      expect(response.status).toBe(400);
+      expect((await jsonBody(response)).error.code).toBe(-32020);
+    });
+
+    it.each([
+      ["absent", { name: "happyfox_get_ticket" }],
+      ["an empty object", { name: "happyfox_get_ticket", arguments: {} }],
+    ])("dispatches arguments that are %s to the tool", async (_label, params) => {
+      const response = await send("tools/call", params);
+
+      // The tool ran with {} and refused the missing ticket_id itself, before any HappyFox call.
+      expect(response.status).toBe(200);
+      const json = await jsonBody(response);
+      expect(json.result.isError).toBe(true);
+      expect(json.result._meta.errorCode).toBe("INVALID_ID");
+      expect(fetchMock.requests()).toHaveLength(0);
+    });
   });
 
   describe("unknown methods", () => {
@@ -602,13 +849,92 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       });
     }
 
-    it("names the supported version in the 404 body for a legacy initialize", async () => {
+    it("names the supported version in the 404 message and the supported methods in data", async () => {
       const response = await send("initialize");
 
       expect(response.status).toBe(404);
       const json = await jsonBody(response);
+      expect(json.error.message).toBe("Method not found: initialize (this server implements MCP 2026-07-28 only).");
+      expect(json.error.data).toEqual({
+        supportedVersions: ["2026-07-28"],
+        supportedMethods: ["server/discover", "tools/list", "tools/call", "resources/list", "resources/read"],
+      });
+    });
+  });
+
+  // Legacy clients have no fall-forward mechanism, so every error answering an initialize names
+  // the version this server speaks.
+  describe("a legacy (2025-11-25) initialize", () => {
+    const legacyInitialize = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "legacy", version: "1.0" } },
+    };
+
+    async function sendLegacy(body: unknown, headers: Record<string, string>): Promise<Record<string, any>> {
+      const response = await new McpApiHandler().fetch(post(body, headers), env, testCtx as any);
+      expect(response.status).toBe(400);
+      return jsonBody(response);
+    }
+
+    it("names the version on the Accept error", async () => {
+      const json = await sendLegacy(legacyInitialize, { "Content-Type": "application/json", Accept: "application/json" });
+
+      expect(json.error.code).toBe(-32600);
+      expect(json.error.message).toBe(
+        "Invalid Request: Accept header must include application/json and text/event-stream (this server implements MCP 2026-07-28 only)."
+      );
+      expect(json.id).toBe(1);
+    });
+
+    it("names the version on the Content-Type error", async () => {
+      const json = await sendLegacy(legacyInitialize, { "Content-Type": "text/plain", Accept: "application/json, text/event-stream" });
+
+      expect(json.error.code).toBe(-32600);
+      expect(json.error.message).toContain("(this server implements MCP 2026-07-28 only)");
+    });
+
+    it("names the version on an envelope error", async () => {
+      const json = await sendLegacy({ ...legacyInitialize, id: null }, { "Content-Type": "application/json", Accept: "application/json, text/event-stream" });
+
+      expect(json.error.code).toBe(-32600);
+      expect(json.error.message).toBe("Invalid Request: id must be a string or a number (this server implements MCP 2026-07-28 only).");
+    });
+
+    it("names the version on the missing Mcp-Method error a conforming legacy client gets", async () => {
+      const json = await sendLegacy(legacyInitialize, { "Content-Type": "application/json", Accept: "application/json, text/event-stream" });
+
+      expect(json.error.code).toBe(-32020);
       expect(json.error.message).toContain("2026-07-28");
-      expect(json.error.message).toContain("server/discover");
+    });
+
+    it("names the version on a protocol version mismatch that echoes 2026-07-28", async () => {
+      // The header is supported, so step 19 answers, and its message names 2026-07-28 as the header value.
+      const response = await send("initialize", {}, {}, { metaProtocolVersion: "2025-11-25" });
+
+      expect(response.status).toBe(400);
+      const json = await jsonBody(response);
+      expect(json.error.code).toBe(-32020);
+      expect(json.error.message).toBe(
+        "Header mismatch: MCP-Protocol-Version header value '2026-07-28' does not match body value '2025-11-25' (this server implements MCP 2026-07-28 only)."
+      );
+    });
+
+    it("adds the note only once to a message that already carries it", async () => {
+      const response = await send("initialize", {}, { protocolVersion: "2025-11-25" }, { metaProtocolVersion: "2025-11-25" });
+
+      expect((await jsonBody(response)).error.message).toBe(
+        "Unsupported protocol version: 2025-11-25 (this server implements MCP 2026-07-28 only)."
+      );
+    });
+
+    it("does not add the note to errors for other methods", async () => {
+      const response = await send("server/discover", {}, { extra: { Accept: "application/json" } });
+
+      expect((await jsonBody(response)).error.message).toBe(
+        "Invalid Request: Accept header must include application/json and text/event-stream."
+      );
     });
   });
 
@@ -695,17 +1021,61 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
   });
 
   describe("server misconfiguration", () => {
-    it("returns 500 -32603 when the encryption key is invalid", async () => {
+    const badEnv = { ...env, CREDENTIAL_ENCRYPTION_KEY: "too-short" };
+
+    it("returns 500 -32603 with the request id when the encryption key is invalid", async () => {
       const response = await new McpApiHandler().fetch(
         post(createRequest("server/discover"), createMCPHeaders("server/discover")),
-        { ...env, CREDENTIAL_ENCRYPTION_KEY: "too-short" },
+        badEnv,
         testCtx as any
       );
 
       expect(response.status).toBe(500);
       const json = await jsonBody(response);
       expect(json.error.code).toBe(-32603);
-      expect("id" in json).toBe(false);
+      expect(json.error.message).toBe("Internal error: server misconfigured.");
+      // The request was well formed, so its id was read and must be echoed.
+      expect(json.id).toBe(1);
+    });
+
+    it("keeps CORS headers on the 500 so a browser client can read it", async () => {
+      const response = await new McpApiHandler().fetch(
+        post(createRequest("server/discover"), { ...createMCPHeaders("server/discover"), Origin: "http://localhost:3000" }),
+        badEnv,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("http://localhost:3000");
+    });
+
+    it("still answers a disallowed Origin with 403", async () => {
+      const response = await new McpApiHandler().fetch(
+        post(createRequest("server/discover"), { ...createMCPHeaders("server/discover"), Origin: "https://evil.example" }),
+        badEnv,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(403);
+    });
+
+    it("still answers a notification with 202", async () => {
+      const response = await new McpApiHandler().fetch(
+        post(createNotification("notifications/initialized"), { "Content-Type": "application/json" }),
+        badEnv,
+        testCtx as any
+      );
+
+      expect(response.status).toBe(202);
+    });
+
+    it("still answers a header validation failure with 400 -32020", async () => {
+      const headers = createMCPHeaders("tools/list");
+      delete headers["Mcp-Method"];
+      const response = await new McpApiHandler().fetch(post(createRequest("tools/list"), headers), badEnv, testCtx as any);
+
+      expect(response.status).toBe(400);
+      expect((await jsonBody(response)).error.code).toBe(-32020);
     });
   });
 
@@ -731,6 +1101,24 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(json.error.code).toBe(403);
       expect(json.error.data).toEqual({ requiredScopes: ["happyfox:admin"] });
       expect(json.result).toBeUndefined();
+    });
+
+    it("leaves scope out of the challenge for a tool that no scope grants", async () => {
+      const denied = vi.spyOn(ToolRegistry.prototype, "callToolWithAuth").mockRejectedValue(
+        new InsufficientScopeError("Insufficient scope: tool 'happyfox_get_ticket' is granted by no scope.", [])
+      );
+
+      const response = await send("tools/call", { name: "happyfox_get_ticket", arguments: { ticket_id: "1" } });
+      denied.mockRestore();
+
+      expect(response.status).toBe(403);
+      const challenge = response.headers.get("WWW-Authenticate") ?? "";
+      expect(challenge).toContain('error="insufficient_scope"');
+      // No scope would let the client step up, so the challenge names none.
+      expect(challenge).not.toContain("scope=");
+      const json = await jsonBody(response);
+      expect(json.error.message).toBe("Insufficient scope: tool 'happyfox_get_ticket' is granted by no scope.");
+      expect(json.error.data).toEqual({ requiredScopes: [] });
     });
 
     it("returns 403 with an insufficient_scope challenge for resources/read without happyfox:read", async () => {
@@ -775,6 +1163,36 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(response.headers.get("Access-Control-Allow-Origin")).toBe("http://localhost:3000");
       expect(response.headers.get("Access-Control-Expose-Headers")).toBe("WWW-Authenticate");
     });
+
+    it.each(["https://worker.test/mcp/", "https://worker.test/mcp/x"])(
+      "names the /mcp resource's metadata document for a request to %s",
+      async (url) => {
+        // The provider routes paths under /mcp here too, but only /mcp has a metadata document.
+        const params = { name: "happyfox_delete_ticket", arguments: { ticket_id: "1" } };
+        const response = await new McpApiHandler().fetch(
+          new Request(url, {
+            method: "POST",
+            headers: createMCPHeaders("tools/call", params),
+            body: JSON.stringify(createRequest("tools/call", params)),
+          }),
+          env,
+          testCtx as any
+        );
+
+        expect(response.status).toBe(403);
+        expect(response.headers.get("WWW-Authenticate")).toContain(
+          'resource_metadata="https://worker.test/.well-known/oauth-protected-resource/mcp"'
+        );
+      }
+    );
+
+    it("states the scope failure in one sentence", async () => {
+      const response = await send("tools/call", { name: "happyfox_delete_ticket", arguments: { ticket_id: "1" } });
+
+      expect((await jsonBody(response)).error.message).toBe(
+        "Insufficient scope: tool 'happyfox_delete_ticket' requires happyfox:admin."
+      );
+    });
   });
 
   describe("credential retrieval failure", () => {
@@ -792,11 +1210,14 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(challenge).toContain(
         'resource_metadata="https://worker.test/.well-known/oauth-protected-resource/mcp"'
       );
+      // The resource's required scopes, as on the OAuth provider's own 401s.
+      expect(challenge).toContain('scope="happyfox:read happyfox:write happyfox:admin"');
 
       const json = await jsonBody(response);
       // Application-defined code outside the JSON-RPC reserved range, mirroring
       // the HTTP status. Not -32603: nothing went wrong inside the server.
       expect(json.error.code).toBe(401);
+      expect(json.error.message).toBe("Unauthorized: stored credentials are missing or expired, so re-authorize.");
       expect(json.id).toBe(1);
     });
 
@@ -875,10 +1296,13 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(challenge).toContain(
         'resource_metadata="https://worker.test/.well-known/oauth-protected-resource/mcp"'
       );
+      expect(challenge).toContain('scope="happyfox:read happyfox:write happyfox:admin"');
       const json = await jsonBody(response);
       expect(json.id).toBe(1);
       expect(json.error.code).toBe(401);
-      expect(json.error.message).toContain("HappyFox rejected the stored API key and auth code");
+      expect(json.error.message).toBe(
+        "Unauthorized: HappyFox rejected the stored API key and auth code, so re-authorize with a working key."
+      );
       expect(json.result).toBeUndefined();
 
       expect(await store.retrieve(tokenId)).toBeNull();
@@ -886,7 +1310,7 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(oauthProvider.revokeGrant).toHaveBeenCalledWith("grant-1", tokenId);
     });
 
-    it("answers the token's next request at step 26, before any HappyFox call", async () => {
+    it("answers the token's next request at step 29, before any HappyFox call", async () => {
       const tokenId = await seedGrant();
       mockHappyFoxGet("/ticket/7/", { error: "Unauthorized" }, 401);
       await sendAs(tokenId, "tools/call", { name: "happyfox_get_ticket", arguments: { ticket_id: "7" } }, fakeOAuthProvider());
@@ -964,11 +1388,70 @@ describe("McpApiHandler - MCP 2026-07-28 transport", () => {
       expect(response.status).toBe(200);
       const json = await jsonBody(response);
       expect(json.error.code).toBe(-32603);
-      expect(typeof json.error.message).toBe("string");
-      expect(json.error.message).toContain("rate limit");
-      expect(json.error.data).toEqual({ uri: "happyfox://categories", statusCode: 429, errorCode: "RATE_LIMIT_EXCEEDED" });
+      // One sentence; HappyFox's multi-sentence lockout text is in data.detail.
+      expect(json.error.message).toBe("Could not read happyfox://categories from HappyFox (RATE_LIMIT_EXCEEDED).");
+      expect(json.error.data).toMatchObject({ uri: "happyfox://categories", statusCode: 429, errorCode: "RATE_LIMIT_EXCEEDED" });
+      expect(json.error.data.detail).toContain("rate limit");
       expect(await store.retrieve(tokenId)).not.toBeNull();
       expect(oauthProvider.revokeGrant).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("tool call rate limit", () => {
+    beforeEach(() => {
+      resetFetchMock();
+    });
+
+    function sendWithLimiter(limiter: unknown): Promise<Response> {
+      const params = { name: "happyfox_get_ticket", arguments: { ticket_id: "7" } };
+      return new McpApiHandler().fetch(
+        post(createRequest("tools/call", params), createMCPHeaders("tools/call", params)),
+        { ...env, TOOL_CALL_LIMITER: limiter },
+        testCtx as any
+      );
+    }
+
+    it("answers a call over the limit with an isError result and calls no HappyFox endpoint", async () => {
+      const limiter = { limit: vi.fn().mockResolvedValue({ success: false }) };
+
+      const response = await sendWithLimiter(limiter);
+
+      expect(response.status).toBe(200);
+      const json = await jsonBody(response);
+      expect(json.result.isError).toBe(true);
+      expect(json.result._meta).toMatchObject({ statusCode: 429, errorCode: "RATE_LIMIT_EXCEEDED" });
+      expect(json.result.content[0].text).toMatch(/^Error: Too many tool calls/);
+      expect(limiter.limit).toHaveBeenCalledWith({ key: "testaccount.happyfox.com" });
+      expect(fetchMock.requests()).toHaveLength(0);
+    });
+
+    it("runs the tool when the limiter allows the call", async () => {
+      const limiter = { limit: vi.fn().mockResolvedValue({ success: true }) };
+      mockHappyFoxGet("/ticket/7/", { id: 7, subject: "Printer" });
+
+      const response = await sendWithLimiter(limiter);
+
+      const json = await jsonBody(response);
+      expect(json.result.isError).toBeUndefined();
+      expect(fetchMock.requests()).toHaveLength(1);
+    });
+
+    it("does not count server/discover or the list methods", async () => {
+      const limiter = { limit: vi.fn().mockResolvedValue({ success: false }) };
+
+      for (const method of ["server/discover", "tools/list", "resources/list"]) {
+        const response = await new McpApiHandler().fetch(
+          post(createRequest(method), createMCPHeaders(method)),
+          { ...env, TOOL_CALL_LIMITER: limiter },
+          testCtx as any
+        );
+        expect(response.status).toBe(200);
+      }
+      expect(limiter.limit).not.toHaveBeenCalled();
+    });
+
+    it("is bound from wrangler.jsonc", () => {
+      expect(typeof env.TOOL_CALL_LIMITER?.limit).toBe("function");
     });
   });
 });

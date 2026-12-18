@@ -223,6 +223,48 @@ describe("CORSMiddleware", () => {
 
       expect(response.body).toBeNull();
     });
+
+    it("allows exactly the MCP headers when the browser asks for none", () => {
+      const middleware = new CORSMiddleware("http://localhost:*");
+      const response = middleware.handlePreflight("http://localhost:3000", null);
+
+      expect(response.headers.get("Access-Control-Allow-Headers")).toBe(
+        "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name"
+      );
+    });
+
+    it("adds the headers a browser client asks for, so its own headers keep working", () => {
+      const middleware = new CORSMiddleware("http://localhost:*");
+      const response = middleware.handlePreflight(
+        "http://localhost:3000",
+        "mcp-method, X-Trace-Id,traceparent"
+      );
+
+      expect(response.status).toBe(204);
+      expect(response.headers.get("Access-Control-Allow-Headers")).toBe(
+        "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-Trace-Id, traceparent"
+      );
+    });
+
+    it("echoes only valid header names, once each", () => {
+      const middleware = new CORSMiddleware("http://localhost:*");
+      const response = middleware.handlePreflight(
+        "http://localhost:3000",
+        "x-a, X-A, bad name, x(b), , x-c"
+      );
+
+      expect(response.headers.get("Access-Control-Allow-Headers")).toBe(
+        "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name, x-a, x-c"
+      );
+    });
+
+    it("still refuses a disallowed origin that asks for headers", () => {
+      const middleware = new CORSMiddleware("https://allowed.com");
+      const response = middleware.handlePreflight("https://evil.com", "x-trace-id");
+
+      expect(response.status).toBe(403);
+      expect(response.headers.get("Access-Control-Allow-Headers")).toBeNull();
+    });
   });
 
   describe("multiple allowed origins", () => {

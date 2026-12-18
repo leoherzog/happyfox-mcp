@@ -2,7 +2,8 @@
  * Consent Page View
  *
  * Renders the OAuth consent page for collecting HappyFox credentials.
- * Uses Pico CSS v2 for minimal, semantic HTML styling.
+ * Uses femto 3 for minimal, semantic HTML styling. Both pages follow the visitor's light or dark
+ * color scheme, so their own rules take every color from a --femto-* token.
  */
 
 import { ConsentPageData, SCOPE_DESCRIPTIONS, HappyFoxScope } from '../types';
@@ -24,47 +25,52 @@ export function renderConsentPage(data: ConsentPageData): string {
 
   const errorHtml = data.error
     ? `
-      <article aria-invalid="true" style="background-color: var(--pico-del-color); color: white; padding: 1rem; margin-bottom: 1rem;">
+      <div role="alert">
         <strong>Error:</strong> ${escapeHtml(data.error)}
-      </article>`
+      </div>`
     : '';
 
-  const logoHtml = data.logoUri
-    ? `<img src="${escapeHtml(data.logoUri)}" alt="${escapeHtml(data.clientName)}" class="client-logo" style="max-height: 48px; margin-bottom: 1rem;">`
-    : '';
+  // The client_id host of a CIMD client is the one domain it proved it controls; the name is its own claim.
+  const clientDomainHtml = data.clientDomain ? ` (${escapeHtml(data.clientDomain)})` : '';
 
-  const clientLinkHtml = data.clientUri
-    ? `<a href="${escapeHtml(data.clientUri)}" target="_blank" rel="noopener">${escapeHtml(data.clientName)}</a>`
-    : escapeHtml(data.clientName);
+  // Any program on this computer could be listening on a loopback redirect, whatever name the client claims.
+  const loopbackWarningHtml = data.redirectIsLoopback
+    ? `
+        <p class="loopback-warning"><strong>Warning:</strong> this address is on your own computer, so any program running on it could receive the access. Continue only if you just started connecting from an app you trust.</p>`
+    : '';
 
   return `<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>Connect to HappyFox</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3/dist/femto.min.css">
   <style>
-    :root { --pico-font-size: 16px; }
+    :root { --femto-font-size: 100%; }
     .client-header { text-align: center; margin-bottom: 2rem; }
+    .loopback-warning { color: var(--femto-del-color); }
+    [role=alert] { margin-bottom: var(--femto-block-spacing-vertical); padding: var(--femto-block-spacing-vertical) var(--femto-block-spacing-horizontal); border-radius: var(--femto-border-radius); background-color: var(--femto-del-color); color: var(--femto-background-color); }
     .scope-list { margin: 1rem 0; padding-left: 1.5rem; }
     .scope-list li { margin: 0.5rem 0; }
     .scope-note { font-size: 0.875rem; }
-    #permission-warnings { margin: 0.25rem 0 0; padding-left: 1.25rem; font-size: 0.875rem; color: var(--pico-del-color); }
-    .form-footer { text-align: center; margin-top: 1rem; }
-    .security-note { text-align: center; font-size: 0.875rem; opacity: 0.8; margin-top: 2rem; }
+    #email-status { font-size: 0.875rem; }
+    #permission-warnings { margin: 0.25rem 0 0; padding-left: 1.25rem; font-size: 0.875rem; color: var(--femto-del-color); }
+    .security-note { text-align: center; font-size: 0.875rem; margin-top: 2rem; }
+    .security-note p { color: var(--femto-muted-color); }
   </style>
 </head>
 <body>
   <main class="container">
     <article>
       <header class="client-header">
-        ${logoHtml}
         <h1>Connect to HappyFox</h1>
         <p>
-          ${clientLinkHtml}
+          <strong>${escapeHtml(data.clientName)}</strong>${clientDomainHtml}
           is requesting access to your HappyFox account.
         </p>
+        <p>Access will be sent to <strong>${escapeHtml(data.redirectHost)}</strong>.</p>${loopbackWarningHtml}
       </header>
 
       ${errorHtml}
@@ -89,71 +95,67 @@ export function renderConsentPage(data: ConsentPageData): string {
       <form method="POST" data-scopes="${escapeHtml(data.requestedScopes.join(' '))}">${data.csrfToken ? `
         <input type="hidden" name="csrf_token" value="${escapeHtml(data.csrfToken)}">` : ''}
         <fieldset>
-          <label>
-            Account Subdomain
-            <input
-              type="text"
-              name="account_name"
-              placeholder="acme"
-              value="${escapeHtml(data.formData?.accountName || '')}"
-              required
-              autocomplete="organization"
-              aria-describedby="account-helper"
-            >
-          </label>
+          <label for="account-name">Account Subdomain</label>
+          <input
+            type="text"
+            id="account-name"
+            name="account_name"
+            placeholder="acme"
+            value="${escapeHtml(data.formData?.accountName || '')}"
+            required
+            autocomplete="organization"
+            aria-describedby="account-helper"
+          >
           <small id="account-helper">Your HappyFox URL: https://<strong>subdomain</strong>.happyfox.com, or .happyfox.net for EU-hosted accounts</small>
 
-          <label>
-            Custom Domain (optional)
-            <input
-              type="text"
-              name="api_host"
-              placeholder="support.example.com"
-              value="${escapeHtml(data.formData?.apiHost || '')}"
-              autocomplete="off"
-              spellcheck="false"
-              aria-describedby="host-helper"
-            >
-          </label>
+          <label for="api-host">Custom Domain (optional)</label>
+          <input
+            type="text"
+            id="api-host"
+            name="api_host"
+            placeholder="support.example.com"
+            value="${escapeHtml(data.formData?.apiHost || '')}"
+            autocomplete="off"
+            spellcheck="false"
+            aria-describedby="host-helper"
+          >
           <small id="host-helper">Only if your HappyFox account uses a custom domain. Enter the host name alone; API requests then go to that domain instead of the subdomain.</small>
 
-          <label>
-            API Key
-            <input
-              type="password"
-              name="api_key"
-              placeholder="Enter your API key"
-              required
-              autocomplete="off"
-            >
-          </label>
+          <label for="api-key">API Key</label>
+          <input
+            type="password"
+            id="api-key"
+            name="api_key"
+            placeholder="Enter your API key"
+            required
+            autocomplete="off"
+          >
 
-          <label>
-            Auth Code
-            <input
-              type="password"
-              name="auth_code"
-              placeholder="Enter your auth code"
-              required
-              autocomplete="off"
-              aria-describedby="api-helper"
-            >
-          </label>
+          <label for="auth-code">Auth Code</label>
+          <input
+            type="password"
+            id="auth-code"
+            name="auth_code"
+            placeholder="Enter your auth code"
+            required
+            autocomplete="off"
+            aria-describedby="api-helper"
+          >
           <small id="api-helper">Find these in HappyFox: Apps &rarr; Goodies &rarr; API</small>
 
-          <label>
-            Your Staff Email
-            <input
-              type="email"
-              name="email"
-              placeholder="you@company.com"
-              value="${escapeHtml(data.formData?.email || '')}"
-              required
-              autocomplete="email"
-              aria-describedby="email-helper"
-            >
-          </label>
+          <label for="staff-email">Your Staff Email</label>
+          <input
+            type="email"
+            id="staff-email"
+            name="email"
+            placeholder="you@company.com"
+            value="${escapeHtml(data.formData?.email || '')}"
+            required
+            autocomplete="email"
+            aria-describedby="email-helper"
+          >
           <small id="email-helper">Must match your email in HappyFox staff settings. The agent must be active.</small>
+          <div id="email-status" role="status"></div>
         </fieldset>
 
         <fieldset>
@@ -179,10 +181,7 @@ export function renderConsentPage(data: ConsentPageData): string {
         </fieldset>
 
         <button type="submit">Connect HappyFox Account</button>
-
-        <footer class="form-footer">
-          <a href="javascript:history.back()" role="button" class="secondary outline">Cancel</a>
-        </footer>
+        <button type="submit" name="action" value="deny" formnovalidate class="secondary outline">Deny</button>
       </form>
 
       <footer class="security-note">
@@ -200,13 +199,8 @@ export function renderConsentPage(data: ConsentPageData): string {
   var authCodeInput = form.querySelector('input[name="auth_code"]');
   var apiHostInput = form.querySelector('input[name="api_host"]');
   var csrfInput = form.querySelector('input[name="csrf_token"]');
-  var emailHelper = document.getElementById('email-helper');
+  var status = document.getElementById('email-status');
   var scopes = (form.getAttribute('data-scopes') || '').split(' ').filter(Boolean);
-
-  var status = document.createElement('span');
-  status.id = 'email-status';
-  status.style.cssText = 'display:block;margin-top:0.25rem;font-size:0.875rem';
-  emailHelper.parentNode.insertBefore(status, emailHelper.nextSibling);
 
   var warningList = document.createElement('ul');
   warningList.id = 'permission-warnings';
@@ -234,11 +228,13 @@ export function renderConsentPage(data: ConsentPageData): string {
     showWarnings([]);
     if (!email || !accountName || !apiKey || !authCode) {
       status.textContent = '';
+      status.removeAttribute('aria-busy');
       emailInput.removeAttribute('aria-invalid');
       return;
     }
 
     status.textContent = 'Checking...';
+    status.setAttribute('aria-busy', 'true');
     status.style.color = 'inherit';
 
     fetch('/api/validate-staff', {
@@ -251,20 +247,22 @@ export function renderConsentPage(data: ConsentPageData): string {
     })
     .then(function(res) { return res.json(); })
     .then(function(data) {
+      status.removeAttribute('aria-busy');
       if (data.valid) {
         status.innerHTML = '\\u2713 Found: <strong>' + escapeHtmlJs(data.staffName) + '</strong>';
-        status.style.color = 'var(--pico-ins-color)';
+        status.style.color = 'var(--femto-ins-color)';
         emailInput.setAttribute('aria-invalid', 'false');
         showWarnings(data.warnings);
       } else {
         status.textContent = '\\u2717 ' + data.error;
-        status.style.color = 'var(--pico-del-color)';
+        status.style.color = 'var(--femto-del-color)';
         emailInput.setAttribute('aria-invalid', 'true');
       }
     })
     .catch(function() {
+      status.removeAttribute('aria-busy');
       status.textContent = '\\u2717 Connection error';
-      status.style.color = 'var(--pico-del-color)';
+      status.style.color = 'var(--femto-del-color)';
     });
   });
 
@@ -286,12 +284,16 @@ export function renderConsentPage(data: ConsentPageData): string {
  */
 export function renderErrorPage(title: string, message: string): string {
   return `<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>${escapeHtml(title)}</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3/dist/femto.min.css">
+  <style>
+    :root { --femto-font-size: 100%; }
+  </style>
 </head>
 <body>
   <main class="container">
@@ -308,4 +310,3 @@ export function renderErrorPage(title: string, message: string): string {
 </body>
 </html>`;
 }
-

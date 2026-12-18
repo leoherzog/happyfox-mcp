@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { decodeMcpHeaderValue, HeaderValueError } from "../../../src/mcp/headers";
+import { decodeMcpHeaderValue, hasValidHeaderCharacters, HeaderValueError } from "../../../src/mcp/headers";
 
 /**
  * MCP 2026-07-28 transport, "Standard Request Headers":
@@ -91,5 +91,30 @@ describe("decodeMcpHeaderValue", () => {
     it("names the failure as an invalid header value (maps to -32020)", () => {
       expect(() => decodeMcpHeaderValue("=?base64?!!!?=")).toThrow(/invalid characters/i);
     });
+
+    it("throws HeaderValueError on a payload that is not UTF-8, instead of decoding U+FFFD", () => {
+      // base64 of the single byte 0xFF, which no UTF-8 sequence starts with.
+      expect(() => decodeMcpHeaderValue("=?base64?/w==?=")).toThrow(HeaderValueError);
+      expect(() => decodeMcpHeaderValue("=?base64?/w==?=")).toThrow(/invalid characters/i);
+    });
+
+    it("keeps a leading byte order mark, so the decoded value is exact", () => {
+      // base64 of EF BB BF 78: a UTF-8 BOM, then "x".
+      expect(decodeMcpHeaderValue("=?base64?77u/eA==?=")).toBe("\uFEFFx");
+    });
+  });
+});
+
+/**
+ * "Validation failure conditions include: ... A header value contains invalid characters."
+ * A plain value may hold only HTAB and 0x20-0x7E; anything else must be sentinel-encoded.
+ */
+describe("hasValidHeaderCharacters", () => {
+  it.each(["tools/list", "2026-07-28", "happyfox://categories", "a\tb", " ~"])("accepts %j", (value) => {
+    expect(hasValidHeaderCharacters(value)).toBe(true);
+  });
+
+  it.each(["caf\u00e9", "tools/list\u00e9", "a\u0001b", "a\u007fb", "\u4e16"])("rejects %j", (value) => {
+    expect(hasValidHeaderCharacters(value)).toBe(false);
   });
 });

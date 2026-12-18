@@ -2,6 +2,8 @@
  * OAuth 2.0 type definitions for HappyFox MCP Server
  */
 
+import type { ConsentDescription } from '@cloudflare/workers-oauth-provider';
+
 /**
  * Props stored in the OAuth grant and passed to the API handler. Everything else about the
  * grant lives in the encrypted KV credential record keyed by tokenId; scopes are here
@@ -26,11 +28,14 @@ export interface StoredCredentials {
   expiresAt: number;  // Unix timestamp (seconds)
 }
 
-// Consent page template data
-export interface ConsentPageData {
-  clientName: string;
-  clientUri?: string;
-  logoUri?: string;
+/**
+ * Consent page template data. The client fields come from the library's describeConsent(), and
+ * every one may come from the client, so the page escapes them. The client's logo_uri and
+ * client_uri are left out: the page never loads a client-chosen image or presents a client-chosen
+ * link as its identity.
+ */
+export interface ConsentPageData
+  extends Pick<ConsentDescription, 'clientName' | 'clientDomain' | 'redirectHost' | 'redirectIsLoopback'> {
   requestedScopes: string[];
   error?: string;
   csrfToken?: string;  // CSRF protection token

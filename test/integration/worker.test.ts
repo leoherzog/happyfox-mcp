@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { env, exports as workerExports } from "cloudflare:workers";
-import { getOAuthApi } from "@cloudflare/workers-oauth-provider";
+import { getOAuthApi, type ClientInfo } from "@cloudflare/workers-oauth-provider";
 import { fetchMock } from "../helpers/fetch-mock";
 import { createRequest, createMCPHeaders } from "../helpers/json-rpc";
 import { resetFetchMock, mockHappyFoxGet, sentHappyFoxRequests } from "../helpers/fetch-mock-helpers";
@@ -39,11 +39,16 @@ describe("Worker Fetch Handler - OAuth MCP Server", () => {
       expect(response.headers.get("Content-Type")).toBe("application/json");
 
       const body = await response.json() as Record<string, unknown>;
-      expect(body.issuer).toBeDefined();
-      expect(body.authorization_endpoint).toBeDefined();
-      expect(body.token_endpoint).toBeDefined();
+      expect(body.issuer).toBe("https://worker.test");
+      expect(body.authorization_endpoint).toBe("https://worker.test/authorize");
+      expect(body.token_endpoint).toBe("https://worker.test/oauth/token");
       expect(body.response_types_supported).toContain("code");
-      expect(body.code_challenge_methods_supported).toContain("S256");
+      expect(body.code_challenge_methods_supported).toEqual(["S256"]);
+      // RFC 9207: every authorization response, errors included, carries iss.
+      expect(body.authorization_response_iss_parameter_supported).toBe(true);
+      // Clients identify by metadata-document URL; there is no dynamic registration.
+      expect(body.client_id_metadata_document_supported).toBe(true);
+      expect(body).not.toHaveProperty("registration_endpoint");
     });
 
     it("returns OAuth protected resource metadata", async () => {
@@ -76,23 +81,39 @@ describe("Worker Fetch Handler - OAuth MCP Server", () => {
   });
 
   describe("Authorization Endpoint (Consent Flow)", () => {
-    // The library rejects these before handleAuthorize validates anything; the handler turns its
+    // The library rejects these before handleAuthorize validates anything. Once it has validated
+    // the redirect_uri it redirects back to the client; before that, the handler turns its
     // AuthorizationError or CimdFetchError into a 400 page, never the generic 500.
+    let clientId: string;
 
-    it("returns 400 for missing PKCE (handled by OAuth library)", async () => {
-      const response = await workerExports.default.fetch("https://worker.test/authorize?client_id=https://example.com/.well-known/oauth-client-metadata&redirect_uri=https://example.com/callback&response_type=code&state=test", {
-        method: "GET"
-      });
-
-      expect(response.status).toBe(400);
+    beforeAll(async () => {
+      clientId = await registerClient();
     });
 
-    it("returns 400 for unsupported response types (handled by OAuth library)", async () => {
-      const response = await workerExports.default.fetch("https://worker.test/authorize?client_id=https://example.com/.well-known/oauth-client-metadata&redirect_uri=https://example.com/callback&response_type=token&code_challenge=test&code_challenge_method=S256", {
-        method: "GET"
+    it("redirects a public client without PKCE back with invalid_request (handled by OAuth library)", async () => {
+      const response = await authorize({ client_id: clientId, response_type: "code" });
+
+      expect(errorRedirect(response, "invalid_request").get("code")).toBeNull();
+    });
+
+    it("redirects an unsupported response type back with unsupported_response_type (handled by OAuth library)", async () => {
+      const response = await authorize({
+        client_id: clientId, response_type: "token", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256",
+      });
+
+      errorRedirect(response, "unsupported_response_type");
+    });
+
+    it("answers 400 when a client's metadata document cannot be loaded", async () => {
+      // A CIMD client_id while outbound fetches are refused, so the lookup throws CimdFetchError.
+      const response = await authorize({
+        client_id: "https://example.com/.well-known/oauth-client-metadata",
+        redirect_uri: "https://example.com/callback",
+        response_type: "code", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256",
       });
 
       expect(response.status).toBe(400);
+      expect(await response.text()).toContain("The client metadata document could not be loaded.");
     });
   });
 
@@ -162,6 +183,11 @@ describe("Worker Fetch Handler - OAuth MCP Server", () => {
 
       // OAuth provider should reject unauthenticated requests
       expect(response.status).toBe(401);
+      const challenge = response.headers.get("WWW-Authenticate");
+      // Where a client discovers the authorization server (RFC 9728 §5.1).
+      expect(challenge).toContain('resource_metadata="https://worker.test/.well-known/oauth-protected-resource/mcp"');
+      // The same scope the handler's own invalid_token challenges name.
+      expect(challenge).toContain('scope="happyfox:read happyfox:write happyfox:admin"');
       // Never cacheable - responses are per-user
       expect(response.headers.get("Cache-Control")).toBe("no-store");
     });
@@ -186,13 +212,82 @@ describe("Worker Fetch Handler - OAuth MCP Server", () => {
     });
   });
 
-  describe("Origin Validation", () => {
-    it("allows requests from localhost", async () => {
+  // The Worker checks Origin on /mcp before the OAuth provider, which would otherwise answer a
+  // preflight with a permissive 204 and an unauthenticated request with 401 first.
+  describe("Origin Validation on /mcp", () => {
+    const EVIL = "https://evil.example";
+
+    const post = (headers: Record<string, string> = {}): RequestInit => ({
+      method: "POST",
+      headers: { ...createMCPHeaders("server/discover"), ...headers, Origin: EVIL },
+      body: JSON.stringify(createRequest("server/discover")),
+    });
+
+    it.each<[string, RequestInit]>([
+      ["OPTIONS", { method: "OPTIONS", headers: { Origin: EVIL } }],
+      ["POST without a token", post()],
+      ["POST with an invalid token", post({ Authorization: "Bearer invalid-token" })],
+      ["GET", { method: "GET", headers: { Origin: EVIL } }],
+    ])("answers %s from a disallowed Origin with 403", async (_label, init) => {
+      const response = await workerExports.default.fetch("https://worker.test/mcp", init);
+
+      expect(response.status).toBe(403);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      // Not the provider's response, which would reflect the Origin.
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    });
+
+    it("guards the paths under /mcp the provider also routes to the handler", async () => {
+      const response = await workerExports.default.fetch("https://worker.test/mcp/anything", {
+        method: "OPTIONS",
+        headers: { Origin: EVIL },
+      });
+
+      expect(response.status).toBe(403);
+    });
+
+    it("answers a preflight from an allowed Origin with this server's CORS policy", async () => {
+      const response = await workerExports.default.fetch("https://worker.test/mcp", {
+        method: "OPTIONS",
+        headers: {
+          Origin: "http://localhost:3000",
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "authorization, content-type, mcp-method, x-trace-id",
+        },
+      });
+
+      expect(response.status).toBe(204);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("http://localhost:3000");
+      expect(response.headers.get("Access-Control-Allow-Methods")).toBe("POST, OPTIONS");
+      const allowHeaders = response.headers.get("Access-Control-Allow-Headers") ?? "";
+      for (const name of ["Authorization", "Content-Type", "Accept", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "x-trace-id"]) {
+        expect(allowHeaders).toContain(name);
+      }
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+    });
+
+    it("answers a preflight without an Origin", async () => {
+      const response = await workerExports.default.fetch("https://worker.test/mcp", { method: "OPTIONS" });
+
+      expect(response.status).toBe(204);
+    });
+
+    it("lets a request from an allowed Origin reach the provider's 401", async () => {
+      const response = await workerExports.default.fetch("https://worker.test/mcp", {
+        method: "POST",
+        headers: { ...createMCPHeaders("server/discover"), Origin: "http://localhost:3000" },
+        body: JSON.stringify(createRequest("server/discover")),
+      });
+
+      expect(response.status).toBe(401);
+      expect(response.headers.get("WWW-Authenticate")).toContain("Bearer");
+      expect(response.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
+    });
+
+    it("leaves other paths to the provider, whatever the Origin", async () => {
       const response = await workerExports.default.fetch("https://worker.test/.well-known/oauth-authorization-server", {
         method: "GET",
-        headers: {
-          "Origin": "http://localhost:3000"
-        }
+        headers: { Origin: EVIL },
       });
 
       expect(response.status).toBe(200);
@@ -206,23 +301,32 @@ describe("Worker Fetch Handler - OAuth MCP Server", () => {
       expect(response.status).toBe(200);
     });
   });
-
-  describe("OPTIONS Preflight", () => {
-    it("handles OPTIONS preflight for well-known endpoints", async () => {
-      const response = await workerExports.default.fetch("https://worker.test/.well-known/oauth-authorization-server", {
-        method: "OPTIONS",
-        headers: { Origin: "http://localhost:3000" }
-      });
-
-      // Well-known endpoints may or may not have CORS middleware
-      // At minimum should not error
-      expect([200, 204, 404]).toContain(response.status);
-    });
-  });
 });
 
 const REDIRECT_URI = "https://client.example/callback";
 const STAFF_EMAIL = "george@happyfox-test.com";
+/** A valid S256 challenge, for requests that never reach the token exchange. */
+const CODE_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/** GET /authorize with REDIRECT_URI and state-1 unless overridden, without following a redirect. */
+function authorize(params: Record<string, string>): Promise<Response> {
+  return workerExports.default.fetch(`https://worker.test/authorize?${new URLSearchParams({
+    redirect_uri: REDIRECT_URI,
+    state: "state-1",
+    ...params,
+  })}`, { redirect: "manual" });
+}
+
+/** Asserts a 302 back to REDIRECT_URI with `error`, state-1 and this issuer (RFC 9207); returns its query. */
+function errorRedirect(response: Response, error: string): URLSearchParams {
+  expect(response.status).toBe(302);
+  const location = new URL(response.headers.get("Location")!);
+  expect(location.origin + location.pathname).toBe(REDIRECT_URI);
+  expect(location.searchParams.get("error")).toBe(error);
+  expect(location.searchParams.get("state")).toBe("state-1");
+  expect(location.searchParams.get("iss")).toBe("https://worker.test");
+  return location.searchParams;
+}
 
 /** A GET /staff/ record shaped like the Docs/360 §2 example. */
 function staffRecord(overrides: Record<string, unknown> = {}) {
@@ -244,7 +348,7 @@ function base64url(bytes: ArrayBuffer | Uint8Array): string {
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function registerClient(): Promise<string> {
+async function registerClient(overrides: Partial<ClientInfo> = {}): Promise<string> {
   const helpers = getOAuthApi({
     apiRoute: "/mcp",
     apiHandler: { fetch: async () => new Response(null) },
@@ -257,6 +361,7 @@ async function registerClient(): Promise<string> {
     redirectUris: [REDIRECT_URI],
     clientName: "Test Client",
     tokenEndpointAuthMethod: "none",
+    ...overrides,
   });
   return client.clientId;
 }
@@ -265,10 +370,14 @@ interface Consent {
   url: string;
   csrf: string;
   verifier: string;
+  html: string;
 }
 
-/** GET /authorize with an S256 challenge; returns the consent URL and its CSRF token. */
-async function openConsent(clientId: string, scope = "happyfox:read"): Promise<Consent> {
+/**
+ * GET /authorize with an S256 challenge, plus any `extra` parameters; returns the consent URL, its
+ * CSRF token and the page.
+ */
+async function openConsent(clientId: string, scope = "happyfox:read", extra: Record<string, string> = {}): Promise<Consent> {
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const challenge = base64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
   const url = `https://worker.test/authorize?${new URLSearchParams({
@@ -279,14 +388,14 @@ async function openConsent(clientId: string, scope = "happyfox:read"): Promise<C
     code_challenge_method: "S256",
     scope,
     state: "state-1",
+    ...extra,
   })}`;
 
   const response = await workerExports.default.fetch(url);
   expect(response.status).toBe(200);
   const csrf = /csrf_token=([^;]+)/.exec(response.headers.get("Set-Cookie") ?? "")?.[1];
   expect(csrf).toBeDefined();
-  await response.text();
-  return { url, csrf: csrf!, verifier };
+  return { url, csrf: csrf!, verifier, html: await response.text() };
 }
 
 async function submitConsent(consent: Consent, fields: Record<string, string> = {}): Promise<Response> {
@@ -408,6 +517,20 @@ describe("Consent POST", () => {
     expect((await submitConsent(consent)).status).toBe(302);
   });
 
+  it("redirects to the client with the code, its state and iss", async () => {
+    const consent = await openConsent(clientId);
+    mockHappyFoxGet("/staff/", [staffRecord()]);
+
+    const response = await submitConsent(consent);
+
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("Location")!);
+    expect(location.origin + location.pathname).toBe(REDIRECT_URI);
+    expect(location.searchParams.get("code")).toBeTruthy();
+    expect(location.searchParams.get("state")).toBe("state-1");
+    expect(location.searchParams.get("iss")).toBe("https://worker.test");
+  });
+
   it("rejects an agent whose staff record is inactive", async () => {
     const consent = await openConsent(clientId);
     mockHappyFoxGet("/staff/", [staffRecord({ active: false })]);
@@ -449,7 +572,142 @@ describe("Consent POST", () => {
     const response = await discover(tokens.access_token);
 
     expect(response.status).toBe(401);
-    expect(response.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+    const challenge = response.headers.get("WWW-Authenticate");
+    expect(challenge).toContain('error="invalid_token"');
+    expect(challenge).toContain('scope="happyfox:read happyfox:write happyfox:admin"');
+  });
+});
+
+describe("Consent page", () => {
+  let clientId: string;
+
+  beforeAll(async () => {
+    // A logo and a home page of the client's choosing, neither of which the page may show.
+    clientId = await registerClient({ logoUri: "https://logo.example/logo.png", clientUri: "https://home.example" });
+  });
+
+  beforeEach(() => {
+    resetFetchMock();
+  });
+
+  it("shows where the code goes, and neither the client's logo nor its client_uri", async () => {
+    const { html } = await openConsent(clientId);
+
+    expect(html).toContain("<strong>Test Client</strong>");
+    expect(html).toContain("Access will be sent to <strong>client.example</strong>.");
+    expect(html).not.toContain("logo.example");
+    expect(html).not.toContain("home.example");
+    expect(html).not.toContain('class="loopback-warning"');
+  });
+
+  it("names the client_id host of a client identified by a metadata document", async () => {
+    const cimdClientId = "https://app.example/oauth/client.json";
+    fetchMock.get("https://app.example")
+      .intercept({ path: "/oauth/client.json", method: "GET" })
+      .reply(200, JSON.stringify({
+        client_id: cimdClientId,
+        client_name: "Example App",
+        redirect_uris: [REDIRECT_URI],
+        token_endpoint_auth_method: "none",
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=300" } });
+
+    const response = await authorize({
+      client_id: cimdClientId, response_type: "code", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256",
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toMatch(/<strong>Example App<\/strong> \(app\.example\)\s+is requesting access/);
+  });
+
+  it("keeps showing where the code goes when the form is re-rendered with an error", async () => {
+    const response = await submitConsent(await openConsent(clientId), { region: "EU" });
+
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("Access will be sent to <strong>client.example</strong>.");
+  });
+
+  it("warns when the code goes to an app on this computer", async () => {
+    const loopback = "http://127.0.0.1:33418/callback";
+    const loopbackClient = await registerClient({ redirectUris: [loopback] });
+
+    const response = await authorize({
+      client_id: loopbackClient, redirect_uri: loopback,
+      response_type: "code", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256",
+    });
+
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain("Access will be sent to <strong>127.0.0.1</strong>.");
+    expect(html).toContain('class="loopback-warning"');
+  });
+
+  /** Asserts an HTML page with `status` that no other site may frame. */
+  async function expectUnframeable(response: Response, status: number): Promise<string> {
+    expect(response.status).toBe(status);
+    expect(response.headers.get("Content-Type")).toBe("text/html");
+    expect(response.headers.get("Content-Security-Policy")).toBe("frame-ancestors 'none'");
+    expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+    return response.text();
+  }
+
+  // OAuth 2.1 §7.10: authorization servers MUST prevent clickjacking.
+  it.each<[string, (consent: Consent) => Promise<Response>, number]>([
+    ["the consent page", (consent) => workerExports.default.fetch(consent.url), 200],
+    ["the form re-rendered with an error", (consent) => submitConsent(consent, { region: "EU" }), 400],
+    ["a failed CSRF check", (consent) => submitConsent(consent, { csrf_token: "forged" }), 400],
+    ["a request it cannot send back to the client", () => authorize({
+      client_id: "no-such-client", response_type: "code", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256",
+    }), 400],
+    // Outbound fetches are refused, so the metadata lookup throws CimdFetchError.
+    ["a client whose metadata document cannot be loaded", () => authorize({
+      client_id: "https://example.com/.well-known/oauth-client-metadata", redirect_uri: "https://example.com/callback",
+      response_type: "code", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256",
+    }), 400],
+  ])("forbids framing %s", async (_label, send, status) => {
+    await expectUnframeable(await send(await openConsent(clientId)), status);
+  });
+
+  it("forbids framing the 500 page", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // A POST that is not a form makes request.formData() throw, which only the generic catch handles.
+    const { url } = await openConsent(clientId);
+    const response = await workerExports.default.fetch(url, { method: "POST", body: "not a form", redirect: "manual" });
+    error.mockRestore();
+
+    expect(await expectUnframeable(response, 500)).toContain("An unexpected error occurred.");
+  });
+
+  it("sends Deny back to the client as access_denied, without checking the empty fields", async () => {
+    const response = await submitConsent(await openConsent(clientId), {
+      account_name: "", api_key: "", auth_code: "", email: "", action: "deny",
+    });
+
+    expect(errorRedirect(response, "access_denied").get("code")).toBeNull();
+    expect(sentHappyFoxRequests()).toHaveLength(0);
+  });
+
+  it("refuses Deny without the CSRF token", async () => {
+    const response = await submitConsent(await openConsent(clientId), { csrf_token: "forged", action: "deny" });
+
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("CSRF token validation failed.");
+  });
+
+  it("sends a request for only unknown scopes back as invalid_scope", async () => {
+    const response = await authorize({
+      client_id: clientId, response_type: "code", code_challenge: CODE_CHALLENGE, code_challenge_method: "S256", scope: "foo:bar",
+    });
+
+    errorRedirect(response, "invalid_scope");
+  });
+
+  it("sends a confidential client without PKCE back as invalid_request", async () => {
+    // The library requires PKCE of public clients only; this server requires it of every client.
+    const confidential = await registerClient({ tokenEndpointAuthMethod: "client_secret_basic" });
+
+    const response = await authorize({ client_id: confidential, response_type: "code" });
+
+    expect(errorRedirect(response, "invalid_request").get("error_description")).toBe("PKCE with S256 is required.");
   });
 });
 
@@ -475,10 +733,7 @@ describe("Tokens are bound to the origin's /mcp resource", () => {
       state: "state-1",
     })}`, { redirect: "manual" });
 
-    expect(response.status).toBe(302);
-    const location = new URL(response.headers.get("Location")!);
-    expect(location.origin + location.pathname).toBe(REDIRECT_URI);
-    expect(location.searchParams.get("error")).toBe("invalid_target");
+    errorRedirect(response, "invalid_target");
   });
 
   it("answers 400, not 500, when the client_id is unknown", async () => {
@@ -491,6 +746,30 @@ describe("Tokens are bound to the origin's /mcp resource", () => {
     })}`, { redirect: "manual" });
 
     expect(response.status).toBe(400);
+  });
+
+  // RFC 8707: a conformant MCP client names the resource on both requests.
+  it("accepts the origin's own /mcp as the resource on /authorize and /oauth/token", async () => {
+    const resource = "https://worker.test/mcp";
+    const consent = await openConsent(clientId, "happyfox:read", { resource });
+    mockHappyFoxGet("/staff/", [staffRecord()]);
+
+    const approved = await submitConsent(consent);
+    expect(approved.status).toBe(302);
+    const code = new URL(approved.headers.get("Location")!).searchParams.get("code");
+    expect(code).toBeTruthy();
+
+    const exchanged = await tokenRequest({
+      grant_type: "authorization_code",
+      code: code!,
+      redirect_uri: REDIRECT_URI,
+      client_id: clientId,
+      code_verifier: consent.verifier,
+      resource,
+    });
+    expect(exchanged.status).toBe(200);
+    const tokens = await exchanged.json() as Tokens;
+    expect((await discover(tokens.access_token)).status).toBe(200);
   });
 
   it("rejects a token presented on another origin", async () => {
@@ -580,7 +859,9 @@ describe("A HappyFox 401 during a request ends the grant", () => {
     });
 
     expect(response.status).toBe(401);
-    expect(response.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+    const challenge = response.headers.get("WWW-Authenticate");
+    expect(challenge).toContain('error="invalid_token"');
+    expect(challenge).toContain('scope="happyfox:read happyfox:write happyfox:admin"');
     expect(await store.retrieve(tokenId)).toBeNull();
 
     const helpers = getOAuthApi({

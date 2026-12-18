@@ -3,6 +3,20 @@
  * Handles origin validation and CORS headers
  */
 
+// MCP 2026-07-28 standard request headers + OAuth Authorization header.
+// Without Mcp-Method / Mcp-Name a browser client cannot send the mandatory headers.
+const ALLOWED_HEADERS = [
+  'Content-Type',
+  'Accept',
+  'Authorization',
+  'MCP-Protocol-Version',
+  'Mcp-Method',
+  'Mcp-Name'
+];
+
+// An RFC 9110 field name, the only thing a preflight may echo back.
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
 export class CORSMiddleware {
   private allowedOrigins: string[];
 
@@ -42,16 +56,7 @@ export class CORSMiddleware {
     const headers: Record<string, string> = {
       // MCP 2026-07-28: POST only. No GET (no SSE stream), no DELETE (no sessions).
       'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      // MCP 2026-07-28 standard request headers + OAuth Authorization header.
-      // Without Mcp-Method / Mcp-Name a browser client cannot send the mandatory headers.
-      'Access-Control-Allow-Headers': [
-        'Content-Type',
-        'Accept',
-        'Authorization',
-        'MCP-Protocol-Version',
-        'Mcp-Method',
-        'Mcp-Name'
-      ].join(', '),
+      'Access-Control-Allow-Headers': ALLOWED_HEADERS.join(', '),
       // WWW-Authenticate is not CORS-safelisted; without exposing it a browser client
       // cannot read the resource_metadata / insufficient_scope challenge on 401 and 403.
       // (This server sets no MCP-* response headers, so none need exposing.)
@@ -69,16 +74,32 @@ export class CORSMiddleware {
     return headers;
   }
 
-  handlePreflight(origin?: string | null): Response {
+  /**
+   * Answer a preflight. Allow-Headers is the MCP list plus every valid name the browser asked for
+   * in Access-Control-Request-Headers, so a client that adds its own headers (tracing, for example)
+   * still passes, as it did with the OAuth library's permissive preflight.
+   */
+  handlePreflight(origin?: string | null, requestedHeaders?: string | null): Response {
     // Check if origin is valid first (per MCP 2026-07-28 spec)
     if (origin && !this.isOriginAllowed(origin) && !this.allowedOrigins.includes('*')) {
       return this.handleInvalidOrigin();
     }
 
-    return new Response(null, {
-      status: 204,
-      headers: this.getCORSHeaders(origin)
-    });
+    const headers = this.getCORSHeaders(origin);
+    headers['Access-Control-Allow-Headers'] = this.allowHeaders(requestedHeaders);
+    return new Response(null, { status: 204, headers });
+  }
+
+  private allowHeaders(requestedHeaders?: string | null): string {
+    const names = [...ALLOWED_HEADERS];
+    const seen = new Set(names.map(name => name.toLowerCase()));
+    for (const name of (requestedHeaders ?? '').split(',').map(item => item.trim())) {
+      if (HEADER_NAME.test(name) && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        names.push(name);
+      }
+    }
+    return names.join(', ');
   }
 
   private isOriginAllowed(origin: string): boolean {

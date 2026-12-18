@@ -7,6 +7,8 @@ import { ConsentPageData, SCOPE_DESCRIPTIONS, AVAILABLE_SCOPES } from '../../../
 describe('renderConsentPage', () => {
   const baseData: ConsentPageData = {
     clientName: 'Test Client',
+    redirectHost: 'client.example',
+    redirectIsLoopback: false,
     requestedScopes: ['happyfox:read'],
   };
 
@@ -23,9 +25,18 @@ describe('renderConsentPage', () => {
       expect(html).toContain('<title>Connect to HappyFox</title>');
     });
 
-    it('includes Pico CSS stylesheet', () => {
+    it('loads femto 3 as its only stylesheet, and reads only femto custom properties', () => {
       const html = renderConsentPage(baseData);
-      expect(html).toContain('picocss/pico@2/css/pico.min.css');
+      expect(html).toContain('<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3/dist/femto.min.css">');
+      expect(html.match(/<link /g)).toHaveLength(1);
+      expect(html).not.toMatch(/var\(--(?!femto-)/);
+    });
+
+    it('follows the system color scheme at a fixed root size', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).toContain('<meta name="color-scheme" content="light dark">');
+      expect(html).not.toContain('data-theme');
+      expect(html).toContain(':root { --femto-font-size: 100%; }');
     });
   });
 
@@ -66,60 +77,58 @@ describe('renderConsentPage', () => {
     });
   });
 
-  describe('client logo', () => {
-    it('renders logo when logoUri provided', () => {
-      const data: ConsentPageData = {
-        ...baseData,
-        logoUri: 'https://example.com/logo.png',
-      };
-      const html = renderConsentPage(data);
-      expect(html).toContain('<img src="https://example.com/logo.png"');
-      expect(html).toContain('class="client-logo"');
+  describe('client identity', () => {
+    it('shows the client_id host of a CIMD client next to its self-asserted name', () => {
+      const html = renderConsentPage({ ...baseData, clientDomain: 'app.example.com' });
+      expect(html).toMatch(/<strong>Test Client<\/strong> \(app\.example\.com\)\s+is requesting access/);
     });
 
-    it('omits logo when logoUri not provided', () => {
+    it('shows the name alone for a client without a verified domain', () => {
       const html = renderConsentPage(baseData);
-      expect(html).not.toContain('<img src=');
-      expect(html).not.toContain('client-logo');
+      expect(html).toMatch(/<strong>Test Client<\/strong>\s+is requesting access/);
     });
 
-    it('escapes HTML in logoUri', () => {
-      const data: ConsentPageData = {
+    it('escapes HTML in the client domain', () => {
+      const html = renderConsentPage({ ...baseData, clientDomain: '"><script>alert(1)</script>' });
+      expect(html).not.toContain('"><script>alert(1)</script>');
+      expect(html).toContain('(&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;)');
+    });
+
+    it('never loads the client logo or links its client_uri, even when handed them', () => {
+      // describeConsent() returns logoUri and clientUri; a caller passing them through must not render them.
+      const html = renderConsentPage({
         ...baseData,
-        logoUri: 'https://example.com/logo.png?a=1&b=2',
-      };
-      const html = renderConsentPage(data);
-      expect(html).toContain('src="https://example.com/logo.png?a=1&amp;b=2"');
+        logoUri: 'https://logo.example/logo.png',
+        clientUri: 'https://elsewhere.example',
+      } as ConsentPageData);
+      expect(html).not.toContain('<img');
+      expect(html).not.toContain('logo.example');
+      expect(html).not.toContain('elsewhere.example');
+      expect(html).not.toContain('<a ');
     });
   });
 
-  describe('client link', () => {
-    it('renders link when clientUri provided', () => {
-      const data: ConsentPageData = {
-        ...baseData,
-        clientUri: 'https://example.com',
-      };
-      const html = renderConsentPage(data);
-      expect(html).toContain('<a href="https://example.com"');
-      expect(html).toContain('target="_blank"');
-      expect(html).toContain('rel="noopener"');
-    });
-
-    it('renders plain text when clientUri not provided', () => {
+  describe('redirect host', () => {
+    it('shows where the access goes', () => {
       const html = renderConsentPage(baseData);
-      // Should have client name but not as a link in the header section
-      expect(html).toContain('Test Client');
-      // The header should not have a link wrapping the client name
-      expect(html).not.toMatch(/<a href="[^"]*"[^>]*>Test Client<\/a>\s*is requesting/);
+      expect(html).toContain('<p>Access will be sent to <strong>client.example</strong>.</p>');
     });
 
-    it('escapes HTML in clientUri', () => {
-      const data: ConsentPageData = {
-        ...baseData,
-        clientUri: 'https://example.com?a=1&b=2',
-      };
-      const html = renderConsentPage(data);
-      expect(html).toContain('href="https://example.com?a=1&amp;b=2"');
+    it('escapes HTML in the redirect host', () => {
+      const html = renderConsentPage({ ...baseData, redirectHost: 'evil.example"><script>alert(1)</script>' });
+      expect(html).not.toContain('"><script>alert(1)</script>');
+      expect(html).toContain('<strong>evil.example&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;</strong>');
+    });
+
+    it('warns when the redirect goes to this computer', () => {
+      const html = renderConsentPage({ ...baseData, redirectHost: '127.0.0.1', redirectIsLoopback: true });
+      expect(html).toContain('<p class="loopback-warning"><strong>Warning:</strong> this address is on your own computer');
+      expect(html).toContain('Continue only if you just started connecting from an app you trust.');
+    });
+
+    it('does not warn for a redirect to another host', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).not.toContain('class="loopback-warning"');
     });
   });
 
@@ -163,13 +172,28 @@ describe('renderConsentPage', () => {
         error: 'Invalid credentials',
       };
       const html = renderConsentPage(data);
-      expect(html).toContain('aria-invalid="true"');
+      // ARIA in HTML allows role="alert" on a div, not on an article.
+      expect(html).toContain('<div role="alert">');
       expect(html).toContain('Invalid credentials');
+      expect(html).not.toMatch(/<article[^>]*role="alert"/);
+      expect(html).not.toMatch(/<div role="alert"[^>]*aria-invalid/);
     });
 
     it('omits error section when no error', () => {
       const html = renderConsentPage(baseData);
-      expect(html).not.toContain('aria-invalid="true"');
+      expect(html).not.toContain('role="alert"');
+    });
+
+    it('styles the error box as a card from femto tokens in the page stylesheet', () => {
+      const html = renderConsentPage({ ...baseData, error: 'Invalid credentials' });
+      expect(html).toContain(
+        '[role=alert] { margin-bottom: var(--femto-block-spacing-vertical); ' +
+        'padding: var(--femto-block-spacing-vertical) var(--femto-block-spacing-horizontal); ' +
+        'border-radius: var(--femto-border-radius); background-color: var(--femto-del-color); ' +
+        'color: var(--femto-background-color); }'
+      );
+      expect(html).not.toContain('article[role=alert]');
+      expect(html).not.toMatch(/<div role="alert"[^>]*style=/);
     });
 
     it('escapes HTML in error message', () => {
@@ -389,10 +413,51 @@ describe('renderConsentPage', () => {
       expect(html).toContain('Connect HappyFox Account');
     });
 
-    it('includes cancel button', () => {
+    it('offers a Deny button that posts action=deny past the required fields', () => {
       const html = renderConsentPage(baseData);
-      expect(html).toContain('history.back()');
-      expect(html).toContain('Cancel');
+      expect(html).toContain('<button type="submit" name="action" value="deny" formnovalidate class="secondary outline">Deny</button>');
+      // Connect comes first, so Enter in a field submits it, not Deny.
+      expect(html.indexOf('Connect HappyFox Account')).toBeLessThan(html.indexOf('>Deny</button>'));
+    });
+
+    it('has no Cancel link that leaves the client waiting', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).not.toContain('history.back()');
+      expect(html).not.toContain('Cancel');
+    });
+
+    it('puts each helper text directly after its field, labelled with for', () => {
+      const html = renderConsentPage(baseData);
+      for (const [id, helper] of [
+        ['account-name', 'account-helper'],
+        ['api-host', 'host-helper'],
+        ['auth-code', 'api-helper'],
+        ['staff-email', 'email-helper'],
+      ]) {
+        expect(html).toContain(`<label for="${id}">`);
+        expect(html).toMatch(new RegExp(`<input[^>]*id="${id}"[^>]*aria-describedby="${helper}"[^>]*>\\s*<small id="${helper}">`));
+      }
+    });
+  });
+
+  describe('live staff check', () => {
+    it('announces the result in a status region', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).toContain('<div id="email-status" role="status"></div>');
+      expect(html).toContain("document.getElementById('email-status')");
+    });
+
+    it('marks the status busy while checking', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).toContain("status.setAttribute('aria-busy', 'true')");
+      // Cleared on success, on failure and when the check is skipped.
+      expect(html.match(/status\.removeAttribute\('aria-busy'\)/g)).toHaveLength(3);
+    });
+
+    it('colors the result with femto tokens', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).toContain("status.style.color = 'var(--femto-ins-color)'");
+      expect(html).toContain("status.style.color = 'var(--femto-del-color)'");
     });
   });
 
@@ -407,6 +472,13 @@ describe('renderConsentPage', () => {
       const html = renderConsentPage(baseData);
       expect(html).toContain('never shared with Test Client');
     });
+
+    it('mutes the notice on its paragraph, since femto colors every p with --femto-color', () => {
+      const html = renderConsentPage(baseData);
+      expect(html).toContain('.security-note p { color: var(--femto-muted-color); }');
+      expect(html).not.toMatch(/\.security-note \{[^}]*color:/);
+      expect(html).toMatch(/<footer class="security-note">\s*<p>Your credentials are encrypted/);
+    });
   });
 });
 
@@ -419,9 +491,18 @@ describe('renderErrorPage', () => {
       expect(html).toContain('</html>');
     });
 
-    it('includes Pico CSS stylesheet', () => {
+    it('loads femto 3 as its only stylesheet, and reads only femto custom properties', () => {
       const html = renderErrorPage('Error', 'Something went wrong');
-      expect(html).toContain('picocss/pico@2/css/pico.min.css');
+      expect(html).toContain('<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3/dist/femto.min.css">');
+      expect(html.match(/<link /g)).toHaveLength(1);
+      expect(html).not.toMatch(/var\(--(?!femto-)/);
+    });
+
+    it('follows the system color scheme at a fixed root size', () => {
+      const html = renderErrorPage('Error', 'Something went wrong');
+      expect(html).toContain('<meta name="color-scheme" content="light dark">');
+      expect(html).not.toContain('data-theme');
+      expect(html).toContain(':root { --femto-font-size: 100%; }');
     });
   });
 

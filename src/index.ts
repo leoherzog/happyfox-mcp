@@ -3,12 +3,12 @@
  * MCP 2026-07-28 Streamable HTTP Transport with OAuth 2.0 Authentication
  */
 
-import { AuthorizationError, CimdFetchError, OAuthProvider } from '@cloudflare/workers-oauth-provider';
+import { AuthorizationError, CimdFetchError, OAuthProvider, authorizationErrorRedirect } from '@cloudflare/workers-oauth-provider';
 import type {
   OAuthHelpers,
   AuthRequest,
-  ClientInfo,
   CompleteAuthorizationOptions,
+  ConsentDescription,
   OAuthResourceAuth,
 } from '@cloudflare/workers-oauth-provider';
 import {
@@ -39,7 +39,7 @@ import {
 } from './types';
 import { MCPServer } from './mcp/server';
 import { CORSMiddleware } from './middleware/cors';
-import { decodeMcpHeaderValue, HeaderValueError } from './mcp/headers';
+import { decodeMcpHeaderValue, hasValidHeaderCharacters, HeaderValueError } from './mcp/headers';
 import { renderConsentPage, renderErrorPage } from './oauth/views/consent';
 import { renderHomePage } from './views/home';
 import { validateAndResolveStaff, permissionWarnings } from './oauth/services/happyfox-validator';
@@ -57,6 +57,54 @@ import {
 
 const INVALID_API_HOST_MESSAGE =
   'Enter the custom domain as a host name only, such as support.example.com, without https://, a port or a path.';
+
+/** The MCP endpoint: the OAuth provider's apiRoute and the path of the protected resource `<origin>/mcp`. */
+const MCP_PATH = '/mcp';
+
+/**
+ * The resource's required scopes: the provider's `requiredScopes`, which its own 401s name, and
+ * the `scope` of every `invalid_token` challenge the handler builds, so both 401s match.
+ */
+const REQUIRED_SCOPES: string[] = AVAILABLE_SCOPES;
+
+/** The RFC 9728 document for the resource `<origin>/mcp`, whichever path under /mcp was requested. */
+function resourceMetadataUrl(origin: string): string {
+  return `${origin}/.well-known/oauth-protected-resource${MCP_PATH}`;
+}
+
+/** True for the paths the OAuth provider routes to the API handler: /mcp and everything under it. */
+function isMcpPath(pathname: string): boolean {
+  return pathname === MCP_PATH || pathname.startsWith(`${MCP_PATH}/`);
+}
+
+const VERSION_NOTE = `this server implements MCP ${MCP_PROTOCOL_VERSION} only`;
+
+/**
+ * Name the supported revision in an error answering a legacy `initialize`, which has no
+ * fall-forward mechanism and may show only this message to its user. The note goes before the
+ * final period, so the message stays one sentence; a message that already carries it is unchanged.
+ */
+function withVersionNote(message: string, method: unknown): string {
+  if (method !== 'initialize' || message.includes(VERSION_NOTE)) return message;
+  return `${message.replace(/\.$/, '')} (${VERSION_NOTE}).`;
+}
+
+/**
+ * Parse a JSON-RPC body, keeping the source text of its top-level numeric `id`. Parsing rounds a
+ * number to the nearest double, so `1.00000000000000001` arrives as 1 and `4503599627370496.5` as
+ * 4503599627370496; only the source shows that such an id was not an integer. An `id` nested in
+ * params, such as a tool argument, has another holder and is ignored.
+ */
+function parseJsonRpcBody(text: string): { body: unknown; idSource?: string } {
+  const idSources = new WeakMap<object, string>();
+  const body: unknown = JSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
+    if (key === 'id' && typeof value === 'number' && typeof context?.source === 'string') {
+      idSources.set(this, context.source);
+    }
+    return value;
+  });
+  return { body, idSource: typeof body === 'object' && body !== null ? idSources.get(body) : undefined };
+}
 
 /**
  * Extended environment with OAuth provider helpers
@@ -96,7 +144,8 @@ async function buildAuthContext(
  * MCP 2026-07-28 is stateless: `Mcp-Session-Id` and `Last-Event-ID` are never read, minted or
  * echoed - inbound copies are ignored, not rejected. Do not re-introduce them.
  * env/ctx are 'any' to satisfy OAuthProvider's handler type; it adds `props` and `auth` at runtime.
- * Exported so tests can drive the pipeline directly (the provider answers 401 first).
+ * Exported so unit tests can drive the pipeline directly; the provider answers 401 to a request
+ * without a valid token before it runs.
  */
 export class McpApiHandler {
   async fetch(
@@ -107,27 +156,23 @@ export class McpApiHandler {
     const typedEnv = env as Env;
     const typedCtx = ctx as ExecutionContext & { props: OAuthProps; auth?: OAuthResourceAuth };
 
-    // 1. Checked before anything else so a misconfigured server answers 500, not 401.
-    if (!decodeEncryptionKey(typedEnv.CREDENTIAL_ENCRYPTION_KEY)) {
-      return this.jsonRpcError(INTERNAL_ERROR, 'Internal error: Server misconfigured.', undefined, 500);
-    }
-
     const corsMiddleware = new CORSMiddleware(typedEnv.ALLOWED_ORIGINS);
     const origin = request.headers.get('Origin');
 
-    // 2. Origin validation - an absent Origin is allowed (non-browser clients)
+    // 1. Origin validation - an absent Origin is allowed (non-browser clients). The default
+    //    export runs this check before the OAuth provider; this copy is defense in depth.
     if (!corsMiddleware.isOriginValid(origin)) {
       return corsMiddleware.handleInvalidOrigin();
     }
 
     const corsHeaders = corsMiddleware.getCORSHeaders(origin);
 
-    // 3. Handle OPTIONS preflight
+    // 2. Handle OPTIONS preflight (the default export answers it first in production)
     if (request.method === 'OPTIONS') {
-      return corsMiddleware.handlePreflight(origin);
+      return corsMiddleware.handlePreflight(origin, request.headers.get('Access-Control-Request-Headers'));
     }
 
-    // 4. POST only: no SSE stream (GET) and no session termination (DELETE).
+    // 3. POST only: no SSE stream (GET) and no session termination (DELETE).
     if (request.method !== 'POST') {
       return new Response('Method Not Allowed. This server implements MCP 2026-07-28 (POST only).', {
         status: 405,
@@ -135,115 +180,151 @@ export class McpApiHandler {
       });
     }
 
-    // 5. Parse request body
+    // 4. Parse request body, keeping the source text of its numeric id
     let rawBody: unknown;
+    let idSource: string | undefined;
     try {
-      rawBody = await request.json();
+      ({ body: rawBody, idSource } = parseJsonRpcBody(await request.text()));
     } catch {
       return this.jsonRpcError(PARSE_ERROR, 'Parse error: Invalid JSON', undefined, 400, corsHeaders);
     }
 
-    // 6. Reject batch requests - one JSON-RPC message per POST
+    // 5. Reject batch requests - one JSON-RPC message per POST
     if (Array.isArray(rawBody)) {
       return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: Batch requests are not supported.', undefined, 400, corsHeaders);
     }
 
-    // 7. The body must be a single JSON-RPC object
+    // 6. The body must be a single JSON-RPC object
     if (!rawBody || typeof rawBody !== 'object') {
       return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: Body must be a single JSON-RPC request object.', undefined, 400, corsHeaders);
     }
 
     const body = rawBody as Record<string, unknown>;
-    const id = this.readId(body);
+    const id = this.readId(body, idSource);
+    // Every error from here on echoes the id when it is readable, and names the supported
+    // revision when the body is a legacy `initialize`.
+    const fail = (
+      code: number,
+      message: string,
+      status: number,
+      data?: unknown,
+      extraHeaders?: Record<string, string>
+    ): Response => this.jsonRpcError(code, withVersionNote(message, body.method), id, status, corsHeaders, data, extraHeaders);
 
-    // 8. jsonrpc envelope
+    // 7. jsonrpc envelope
     if (body.jsonrpc !== '2.0') {
-      return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: Missing or invalid jsonrpc field', id, 400, corsHeaders);
+      return fail(INVALID_REQUEST, 'Invalid Request: Missing or invalid jsonrpc field', 400);
     }
 
-    // 9. method
+    // 8. method
     if (typeof body.method !== 'string' || body.method.length === 0) {
-      return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: Missing or invalid method field', id, 400, corsHeaders);
+      return fail(INVALID_REQUEST, 'Invalid Request: Missing or invalid method field', 400);
     }
     const method = body.method;
 
-    // 10. No id means a notification: this revision defines none, so do no work and 202.
+    // 9. No id means a notification: this revision defines none, so do no work and 202.
     if (!('id' in body)) {
       return new Response(null, { status: 202, headers: corsHeaders });
     }
 
-    // 11. Requests MUST carry a string or number id - unlike base JSON-RPC, null is invalid
-    if (id === undefined) {
-      return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: id must be a string or a number', undefined, 400, corsHeaders);
+    // 10. Requests MUST carry a string or integer id - unlike base JSON-RPC, null is invalid.
+    //     readId leaves out a number it cannot echo as written, such as a fraction parsing
+    //     rounded to an integer; a fraction parsed exactly, such as 1.5, is echoed in the error.
+    if (id === undefined || (typeof id === 'number' && !Number.isInteger(id))) {
+      return fail(
+        INVALID_REQUEST,
+        typeof body.id === 'number'
+          ? 'Invalid Request: a numeric id must be an integer, written without a fraction or exponent, no larger than 2^53 - 1 in magnitude.'
+          : 'Invalid Request: id must be a string or a number.',
+        400
+      );
     }
 
-    // 12. Accept header
+    // 11. Accept header
     const acceptHeader = request.headers.get('Accept') || '';
     const hasJson = acceptHeader.includes('application/json') || acceptHeader.includes('*/*');
     const hasSSE = acceptHeader.includes('text/event-stream') || acceptHeader.includes('*/*');
     if (!hasJson || !hasSSE) {
-      return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: Accept header must include application/json and text/event-stream.', id, 400, corsHeaders);
+      return fail(INVALID_REQUEST, 'Invalid Request: Accept header must include application/json and text/event-stream.', 400);
     }
 
-    // 13. Content-Type header
+    // 12. Content-Type header
     const contentType = request.headers.get('Content-Type');
     if (!contentType || !contentType.includes('application/json')) {
-      return this.jsonRpcError(INVALID_REQUEST, 'Invalid Request: Content-Type must be application/json', id, 400, corsHeaders);
+      return fail(INVALID_REQUEST, 'Invalid Request: Content-Type must be application/json', 400);
     }
 
-    // 14/15. Mcp-Method must be present and match the body method exactly (values are case-sensitive).
-    const mcpMethodHeader = request.headers.get('Mcp-Method');
-    if (!mcpMethodHeader) {
-      return this.jsonRpcError(HEADER_MISMATCH, `Header mismatch: Mcp-Method header is required. This server implements MCP ${MCP_PROTOCOL_VERSION} only.`, id, 400, corsHeaders);
-    }
-    if (mcpMethodHeader !== method) {
-      return this.jsonRpcError(HEADER_MISMATCH, `Header mismatch: Mcp-Method header value '${mcpMethodHeader}' does not match body value '${method}'`, id, 400, corsHeaders);
-    }
-
-    // 16. MCP-Protocol-Version must be present
+    // 13. A plain header value may hold only HTAB and 0x20-0x7E; anything else must be
+    //     sentinel-encoded, which only Mcp-Name supports. Checked before any comparison.
     const protocolVersionHeader = request.headers.get('MCP-Protocol-Version');
-    if (!protocolVersionHeader) {
-      return this.jsonRpcError(HEADER_MISMATCH, `Header mismatch: MCP-Protocol-Version header is required. This server implements MCP ${MCP_PROTOCOL_VERSION} only.`, id, 400, corsHeaders);
+    const mcpMethodHeader = request.headers.get('Mcp-Method');
+    for (const [name, value] of [['MCP-Protocol-Version', protocolVersionHeader], ['Mcp-Method', mcpMethodHeader]] as const) {
+      if (value && !hasValidHeaderCharacters(value)) {
+        return fail(HEADER_MISMATCH, `Header mismatch: ${name} header contains invalid characters.`, 400);
+      }
     }
 
-    // 17. params and params._meta are structurally required on every request
     const params = this.asObject(body.params);
     const meta = params ? this.asObject(params._meta) : undefined;
     const metaProtocolVersion = meta ? meta[META_PROTOCOL_VERSION] : undefined;
-    if (!params || !meta || typeof metaProtocolVersion !== 'string') {
-      return this.jsonRpcError(INVALID_PARAMS, `Invalid params: params._meta['${META_PROTOCOL_VERSION}'] is required and must be a string`, id, 400, corsHeaders);
-    }
 
-    // 18. The header and the body must agree on the protocol version
-    if (protocolVersionHeader !== metaProtocolVersion) {
-      return this.jsonRpcError(HEADER_MISMATCH, `Header mismatch: MCP-Protocol-Version header value '${protocolVersionHeader}' does not match body value '${metaProtocolVersion}'`, id, 400, corsHeaders);
-    }
-
-    // 19. This server implements exactly one revision
-    if (metaProtocolVersion !== MCP_PROTOCOL_VERSION) {
-      return this.jsonRpcError(
+    // 14. A revision this server does not implement gets -32022 after the envelope, Accept,
+    //     Content-Type and header-character checks above, but before the Mcp-Method, protocol
+    //     version presence, params and Mcp-Name rules below, so a client of another revision can
+    //     retry from data.supported. A body naming yet another version is still a header mismatch.
+    if (protocolVersionHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(protocolVersionHeader)) {
+      if (typeof metaProtocolVersion === 'string' && metaProtocolVersion !== protocolVersionHeader) {
+        return fail(HEADER_MISMATCH, `Header mismatch: MCP-Protocol-Version header value '${protocolVersionHeader}' does not match body value '${metaProtocolVersion}'`, 400);
+      }
+      return fail(
         UNSUPPORTED_PROTOCOL_VERSION,
-        `Unsupported protocol version: ${metaProtocolVersion}`,
-        id,
+        `Unsupported protocol version: ${protocolVersionHeader} (${VERSION_NOTE}).`,
         400,
-        corsHeaders,
         {
           supported: [...SUPPORTED_PROTOCOL_VERSIONS],
-          requested: metaProtocolVersion,
+          requested: protocolVersionHeader,
         } satisfies UnsupportedProtocolVersionData
       );
     }
 
-    // 20. clientCapabilities is required; clientInfo is NOT - its absence is legal
-    if (!this.asObject(meta[META_CLIENT_CAPABILITIES])) {
-      return this.jsonRpcError(INVALID_PARAMS, `Invalid params: params._meta['${META_CLIENT_CAPABILITIES}'] is required and must be an object`, id, 400, corsHeaders);
+    // 15/16. Mcp-Method must be present and match the body method exactly (values are case-sensitive).
+    if (!mcpMethodHeader) {
+      return fail(HEADER_MISMATCH, `Header mismatch: Mcp-Method header is required (${VERSION_NOTE}).`, 400);
+    }
+    if (mcpMethodHeader !== method) {
+      return fail(HEADER_MISMATCH, `Header mismatch: Mcp-Method header value '${mcpMethodHeader}' does not match body value '${method}'`, 400);
     }
 
-    // 21-24. Mcp-Name mirrors params.name / params.uri on the methods that carry one
+    // 17. MCP-Protocol-Version must be present
+    if (!protocolVersionHeader) {
+      return fail(HEADER_MISMATCH, `Header mismatch: MCP-Protocol-Version header is required (${VERSION_NOTE}).`, 400);
+    }
+
+    // 18. params and params._meta are structurally required on every request
+    if (!params || !meta || typeof metaProtocolVersion !== 'string') {
+      return fail(INVALID_PARAMS, `Invalid params: params._meta['${META_PROTOCOL_VERSION}'] is required and must be a string`, 400);
+    }
+
+    // 19. The header and the body must agree on the protocol version. Step 14 let only a
+    //     supported header through, so agreement also settles the version.
+    if (protocolVersionHeader !== metaProtocolVersion) {
+      return fail(HEADER_MISMATCH, `Header mismatch: MCP-Protocol-Version header value '${protocolVersionHeader}' does not match body value '${metaProtocolVersion}'`, 400);
+    }
+
+    // 20. clientCapabilities is required; clientInfo is NOT - its absence is legal
+    if (!this.asObject(meta[META_CLIENT_CAPABILITIES])) {
+      return fail(INVALID_PARAMS, `Invalid params: params._meta['${META_CLIENT_CAPABILITIES}'] is required and must be an object`, 400);
+    }
+
+    // 21-26. Mcp-Name mirrors params.name / params.uri on the methods that carry one
     if (METHODS_REQUIRING_MCP_NAME.includes(method)) {
       const rawMcpName = request.headers.get('Mcp-Name');
       if (!rawMcpName) {
-        return this.jsonRpcError(HEADER_MISMATCH, `Header mismatch: Mcp-Name header is required for ${method}`, id, 400, corsHeaders);
+        return fail(HEADER_MISMATCH, `Header mismatch: Mcp-Name header is required for ${method}`, 400);
+      }
+      // The raw value, before sentinel decoding: a decoded value may hold any character.
+      if (!hasValidHeaderCharacters(rawMcpName)) {
+        return fail(HEADER_MISMATCH, 'Header mismatch: Mcp-Name header contains invalid characters.', 400);
       }
 
       let decodedMcpName: string;
@@ -251,7 +332,7 @@ export class McpApiHandler {
         decodedMcpName = decodeMcpHeaderValue(rawMcpName);
       } catch (error) {
         if (error instanceof HeaderValueError) {
-          return this.jsonRpcError(HEADER_MISMATCH, error.message, id, 400, corsHeaders);
+          return fail(HEADER_MISMATCH, error.message, 400);
         }
         throw error;
       }
@@ -261,70 +342,79 @@ export class McpApiHandler {
       const field = method === 'tools/call' ? 'name' : 'uri';
       const bodyValue = params[field];
       if (typeof bodyValue !== 'string' || bodyValue.length === 0) {
-        return this.jsonRpcError(INVALID_PARAMS, `Invalid params: params.${field} is required and must be a non-empty string (Mcp-Name header was '${decodedMcpName}')`, id, 400, corsHeaders);
+        return fail(INVALID_PARAMS, `Invalid params: params.${field} is required and must be a non-empty string (Mcp-Name header was '${decodedMcpName}')`, 400);
       }
       if (decodedMcpName !== bodyValue) {
-        return this.jsonRpcError(HEADER_MISMATCH, `Header mismatch: Mcp-Name header value '${decodedMcpName}' does not match body value '${bodyValue}'`, id, 400, corsHeaders);
+        return fail(HEADER_MISMATCH, `Header mismatch: Mcp-Name header value '${decodedMcpName}' does not match body value '${bodyValue}'`, 400);
+      }
+
+      // CallToolRequest allows only an object here, so null, an array or a scalar is a malformed
+      // request, refused before any tool runs. Absent arguments dispatch as {}.
+      if (method === 'tools/call' && 'arguments' in params && !this.asObject(params.arguments)) {
+        return fail(INVALID_PARAMS, 'Invalid params: params.arguments must be an object.', 400);
       }
     }
 
-    // 25. Unknown RPC methods are 404 at the transport layer
+    // 27. Unknown RPC methods are 404 at the transport layer
     if (!isSupportedMethod(method)) {
-      return this.jsonRpcError(
+      return fail(
         METHOD_NOT_FOUND,
-        `Method not found: ${method}. This server implements MCP ${MCP_PROTOCOL_VERSION} and supports: ${SUPPORTED_METHODS.join(', ')}.`,
-        id,
+        `Method not found: ${method} (${VERSION_NOTE}).`,
         404,
-        corsHeaders
+        {
+          supportedVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+          supportedMethods: [...SUPPORTED_METHODS],
+        }
       );
     }
 
-    // 26. Build AuthContext. The bearer token was valid but its credentials are gone,
+    // 28. The key decrypts the stored credentials, so it is checked just before they are read:
+    //     a misconfigured server answers 500, not 401, and every validation error above still
+    //     reaches the client as it would on a working deployment.
+    if (!decodeEncryptionKey(typedEnv.CREDENTIAL_ENCRYPTION_KEY)) {
+      return fail(INTERNAL_ERROR, 'Internal error: server misconfigured.', 500);
+    }
+
+    // 29. Build AuthContext. The bearer token was valid but its credentials are gone,
     //     so the token is unusable: RFC 6750 `invalid_token` plus the resource_metadata
     //     pointer the client needs to re-authorize.
     let authContext: AuthContext;
     try {
       authContext = await buildAuthContext(typedCtx.props, typedEnv, typedCtx.auth?.scope);
     } catch {
-      return this.jsonRpcError(
+      return fail(
         UNAUTHORIZED,
-        'Unauthorized: stored credentials are missing or expired. Please re-authorize.',
-        id,
+        'Unauthorized: stored credentials are missing or expired, so re-authorize.',
         401,
-        corsHeaders,
         undefined,
-        { 'WWW-Authenticate': this.bearerChallenge(request, 'invalid_token', 'Stored credentials are missing or expired') }
+        { 'WWW-Authenticate': this.bearerChallenge(request, 'invalid_token', 'Stored credentials are missing or expired', REQUIRED_SCOPES) }
       );
     }
 
-    // 27. Dispatch. Everything the protocol layer returns is HTTP 200, including
+    // 30. Dispatch. Everything the protocol layer returns is HTTP 200, including
     //     application-level -32602. Only two failures throw: a scope failure is HTTP 403
     //     with an `insufficient_scope` challenge naming the scopes required, and a HappyFox
     //     401 ends the grant and is HTTP 401 with an `invalid_token` challenge.
-    const mcpServer = new MCPServer(authContext);
+    const mcpServer = new MCPServer(authContext, typedEnv.TOOL_CALL_LIMITER);
     let response: MCPResponse;
     try {
       response = await mcpServer.handleRequest(body as unknown as MCPRequest);
     } catch (error) {
       if (error instanceof CredentialsRejectedError) {
         await this.endGrant(env, typedCtx.props.tokenId);
-        return this.jsonRpcError(
+        return fail(
           UNAUTHORIZED,
-          'Unauthorized: HappyFox rejected the stored API key and auth code. Please re-authorize with a working key.',
-          id,
+          'Unauthorized: HappyFox rejected the stored API key and auth code, so re-authorize with a working key.',
           401,
-          corsHeaders,
           undefined,
-          { 'WWW-Authenticate': this.bearerChallenge(request, 'invalid_token', 'HappyFox rejected the stored API key and auth code') }
+          { 'WWW-Authenticate': this.bearerChallenge(request, 'invalid_token', 'HappyFox rejected the stored API key and auth code', REQUIRED_SCOPES) }
         );
       }
       if (error instanceof InsufficientScopeError) {
-        return this.jsonRpcError(
+        return fail(
           INSUFFICIENT_SCOPE,
           error.message,
-          id,
           403,
-          corsHeaders,
           { requiredScopes: error.requiredScopes },
           { 'WWW-Authenticate': this.bearerChallenge(request, 'insufficient_scope', error.message, error.requiredScopes) }
         );
@@ -339,7 +429,7 @@ export class McpApiHandler {
 
   /**
    * End a grant whose HappyFox credentials were rejected: delete the stored credentials, so its
-   * access tokens fail step 26 and its refresh fails revalidation, then revoke the OAuth grant.
+   * access tokens fail step 29 and its refresh fails revalidation, then revoke the OAuth grant.
    * Consent makes the tokenId the grant's userId, and a tokenId is minted per consent, so this
    * revokes only the grant that made the request. Failures are logged, never thrown.
    */
@@ -361,13 +451,13 @@ export class McpApiHandler {
   }
 
   /**
-   * RFC 6750 §3 Bearer challenge. `resource_metadata` (RFC 9728 §5.1) names the same
-   * path-suffixed document the OAuth provider uses on its own 401s, so a client can
-   * reuse what it discovered. Quotes and control chars are stripped from free text.
+   * RFC 6750 §3 Bearer challenge. `resource_metadata` (RFC 9728 §5.1) names the document of the
+   * configured resource `<origin>/mcp`, the one the OAuth provider names on its own 401s, even for
+   * a request to a path under /mcp, whose own path has no document. Quotes and control chars are
+   * stripped from free text.
    */
   private bearerChallenge(request: Request, error: string, description: string, scope?: string[]): string {
-    const url = new URL(request.url);
-    const resourceMetadata = `${url.origin}/.well-known/oauth-protected-resource${url.pathname}`;
+    const resourceMetadata = resourceMetadataUrl(new URL(request.url).origin);
     const quote = (value: string) => `"${value.replace(/["\\\x00-\x1f\x7f]/g, '')}"`;
     const parts = [
       'realm="OAuth"',
@@ -382,12 +472,21 @@ export class McpApiHandler {
   }
 
   /**
-   * Read a JSON-RPC id that is safe to echo. Undefined when absent or not a
-   * string/number; the `id` member is then omitted entirely (never sent as null).
+   * Read a JSON-RPC id that can be echoed exactly. Undefined when absent, not a string/number,
+   * or a number parsing may have changed: beyond ±(2^53 - 1), where integers are rounded, not
+   * finite, which would serialize as null, or written other than it would be echoed, such as
+   * `1.00000000000000001` (parsed as 1), `1.0` or `1e2`. The `id` member is then omitted
+   * entirely, never sent as null or as a different number.
+   * @param idSource - the id's JSON source text; undefined when the runtime does not expose it
    */
-  private readId(body: Record<string, unknown>): string | number | undefined {
+  private readId(body: Record<string, unknown>, idSource?: string): string | number | undefined {
     const raw = body.id;
-    return typeof raw === 'string' || typeof raw === 'number' ? raw : undefined;
+    if (typeof raw === 'string') return raw;
+    if (
+      typeof raw === 'number' && Number.isFinite(raw) && Math.abs(raw) <= Number.MAX_SAFE_INTEGER &&
+      (idSource === undefined || idSource === String(raw))
+    ) return raw;
+    return undefined;
   }
 
   /** Narrow a value to a plain (non-null, non-array) JSON object. */
@@ -487,63 +586,67 @@ async function csrfTokenMatches(request: Request, token: string): Promise<boolea
 }
 
 /**
+ * Every HTML response from /authorize. No other site may frame the consent page, where it could
+ * trick the user into approving (OAuth 2.1 §7.10: authorization servers MUST prevent clickjacking).
+ * X-Frame-Options covers browsers that predate CSP frame-ancestors.
+ */
+function authorizePage(html: string, status: number, headers: Record<string, string> = {}): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html',
+      'Content-Security-Policy': "frame-ancestors 'none'",
+      'X-Frame-Options': 'DENY',
+      ...headers,
+    },
+  });
+}
+
+/**
  * Handle /authorize endpoint
  */
 async function handleAuthorize(request: Request, env: EnvWithOAuth): Promise<Response> {
   try {
     const oauthReq: AuthRequest = await env.OAUTH_PROVIDER.parseAuthRequest(request);
 
+    // parseAuthRequest has validated the redirect_uri, so from here on a refused request goes back
+    // to the client with error, state and iss (RFC 6749 §4.1.2.1, RFC 9207) instead of a local page.
+
+    // The library already refuses every response type but 'code'.
     if (oauthReq.responseType !== 'code') {
-      return new Response(
-        renderErrorPage('Invalid Request', 'Unsupported response_type. Only "code" is supported.'),
-        { status: 400, headers: { 'Content-Type': 'text/html' } }
-      );
+      return Response.redirect(authorizationErrorRedirect(oauthReq, 'unsupported_response_type', 'Only the code response type is supported.'), 302);
     }
 
-    // PKCE required
+    // PKCE required. The library already refuses a public client without it.
     if (!oauthReq.codeChallenge || oauthReq.codeChallengeMethod !== 'S256') {
-      return new Response(
-        renderErrorPage('Invalid Request', 'PKCE with S256 is required.'),
-        { status: 400, headers: { 'Content-Type': 'text/html' } }
-      );
+      return Response.redirect(authorizationErrorRedirect(oauthReq, 'invalid_request', 'PKCE with S256 is required.'), 302);
     }
 
-    const clientInfo = await env.OAUTH_PROVIDER.lookupClient(oauthReq.clientId);
-    if (!clientInfo) {
-      return new Response(
-        renderErrorPage('Invalid Client', 'Unknown client_id.'),
-        { status: 400, headers: { 'Content-Type': 'text/html' } }
-      );
-    }
-
-    // Parse scopes - return error if client explicitly requested only invalid scopes
+    // Parse scopes - refuse a request that names only scopes this server does not have
     let requestedScopes = oauthReq.scope.filter(s => AVAILABLE_SCOPES.includes(s as HappyFoxScope));
     if (requestedScopes.length === 0 && oauthReq.scope.length > 0) {
-      return new Response(
-        renderErrorPage('Invalid Scopes', 'None of the requested scopes are valid.'),
-        { status: 400, headers: { 'Content-Type': 'text/html' } }
-      );
+      return Response.redirect(authorizationErrorRedirect(oauthReq, 'invalid_scope', 'None of the requested scopes are valid.'), 302);
     }
     if (requestedScopes.length === 0) {
       requestedScopes = [...DEFAULT_SCOPES];
     }
 
     if (request.method === 'GET') {
+      // The client's name and, for a CIMD client, its domain; where the code goes, and whether
+      // that is this computer. One metadata lookup, which throws CimdFetchError like lookupClient.
+      const consent = await env.OAUTH_PROVIDER.describeConsent(oauthReq);
       const csrfToken = generateCsrfToken();
       const html = renderConsentPage({
-        clientName: clientInfo.clientName || clientInfo.clientId,
-        clientUri: clientInfo.clientUri,
-        logoUri: clientInfo.logoUri,
+        clientName: consent.clientName,
+        clientDomain: consent.clientDomain,
+        redirectHost: consent.redirectHost,
+        redirectIsLoopback: consent.redirectIsLoopback,
         requestedScopes,
         csrfToken,
       });
-      return new Response(html, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/html',
-          // Path=/ so /api/validate-staff receives it too.
-          'Set-Cookie': `csrf_token=${csrfToken}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=600`,
-        }
+      return authorizePage(html, 200, {
+        // Path=/ so /api/validate-staff receives it too.
+        'Set-Cookie': `csrf_token=${csrfToken}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=600`,
       });
     }
 
@@ -552,12 +655,15 @@ async function handleAuthorize(request: Request, env: EnvWithOAuth): Promise<Res
 
       const csrfToken = formField(formData, 'csrf_token');
       if (!(await csrfTokenMatches(request, csrfToken))) {
-        return new Response(
-          renderErrorPage('Invalid Request', 'CSRF token validation failed. Please try again.'),
-          { status: 400, headers: { 'Content-Type': 'text/html' } }
-        );
+        return authorizePage(renderErrorPage('Invalid Request', 'CSRF token validation failed. Please try again.'), 400);
       }
 
+      // The Deny button: tell the client, which would otherwise wait on its callback until it times out.
+      if (formField(formData, 'action') === 'deny') {
+        return Response.redirect(authorizationErrorRedirect(oauthReq, 'access_denied'), 302);
+      }
+
+      const consent = await env.OAUTH_PROVIDER.describeConsent(oauthReq);
       const accountName = formField(formData, 'account_name').trim();
       const apiKey = formField(formData, 'api_key');
       const authCode = formField(formData, 'auth_code');
@@ -566,7 +672,7 @@ async function handleAuthorize(request: Request, env: EnvWithOAuth): Promise<Res
       const rawApiHost = formField(formData, 'api_host').trim();
       const echo = { accountName, email, region: isRegion(rawRegion) ? rawRegion : 'us', apiHost: rawApiHost };
       // The re-rendered form keeps the token, so the next submit and the live email check still pass.
-      const fail = (message: string) => consentErrorResponse(clientInfo, requestedScopes, message, echo, csrfToken);
+      const fail = (message: string) => consentErrorResponse(consent, requestedScopes, message, echo, csrfToken);
 
       // Docs/360 names exactly two hosted regions; anything else is refused, never defaulted.
       if (!isRegion(rawRegion)) {
@@ -629,22 +735,13 @@ async function handleAuthorize(request: Request, env: EnvWithOAuth): Promise<Res
     // redirectTo only once the client's redirect_uri is validated.
     if (error instanceof AuthorizationError) {
       if (error.redirectTo) return Response.redirect(error.redirectTo, 302);
-      return new Response(
-        renderErrorPage('Invalid Request', error.description),
-        { status: 400, headers: { 'Content-Type': 'text/html' } }
-      );
+      return authorizePage(renderErrorPage('Invalid Request', error.description), 400);
     }
     if (error instanceof CimdFetchError) {
-      return new Response(
-        renderErrorPage('Invalid Client', 'The client metadata document could not be loaded.'),
-        { status: 400, headers: { 'Content-Type': 'text/html' } }
-      );
+      return authorizePage(renderErrorPage('Invalid Client', 'The client metadata document could not be loaded.'), 400);
     }
     console.error('Authorization error:', error);
-    return new Response(
-      renderErrorPage('Error', 'An unexpected error occurred.'),
-      { status: 500, headers: { 'Content-Type': 'text/html' } }
-    );
+    return authorizePage(renderErrorPage('Error', 'An unexpected error occurred.'), 500);
   }
 }
 
@@ -655,21 +752,22 @@ function formField(form: FormData, name: string): string {
 }
 
 function consentErrorResponse(
-  clientInfo: ClientInfo,
+  consent: ConsentDescription,
   requestedScopes: string[],
   error: string,
   formData: { accountName: string; email: string; region: string; apiHost: string },
   csrfToken: string
 ): Response {
-  return new Response(renderConsentPage({
-    clientName: clientInfo.clientName || clientInfo.clientId,
-    clientUri: clientInfo.clientUri,
-    logoUri: clientInfo.logoUri,
+  return authorizePage(renderConsentPage({
+    clientName: consent.clientName,
+    clientDomain: consent.clientDomain,
+    redirectHost: consent.redirectHost,
+    redirectIsLoopback: consent.redirectIsLoopback,
     requestedScopes,
     error,
     formData,
     csrfToken,
-  }), { status: 400, headers: { 'Content-Type': 'text/html' } });
+  }), 400);
 }
 
 /**
@@ -736,16 +834,16 @@ async function handleValidateStaff(request: Request): Promise<Response> {
  */
 function createProvider(origin: string): OAuthProvider {
   return new OAuthProvider({
-    apiRoute: '/mcp',
+    apiRoute: MCP_PATH,
     apiHandler: new McpApiHandler(),
     defaultHandler,
     authorizeEndpoint: '/authorize',
     tokenEndpoint: '/oauth/token',
     scopesSupported: AVAILABLE_SCOPES,
-    resourceMetadata: { resource: `${origin}/mcp` },
+    resourceMetadata: { resource: `${origin}${MCP_PATH}` },
     // Advertised in the protected-resource metadata and the 401 challenge, so a client asks for
     // every scope and consent can offer them all.
-    requiredScopes: AVAILABLE_SCOPES,
+    requiredScopes: REQUIRED_SCOPES,
     refreshTokenTTL: 90 * 24 * 60 * 60, // 90 days (library default is 30)
 
     // Every refresh re-reads the consenting agent, so this bounds how long a deactivated agent or
@@ -811,8 +909,32 @@ function withCacheDefaults(request: Request, response: Response): Response {
   });
 }
 
+/**
+ * Origin guard for /mcp, run before the OAuth provider. The provider answers every preflight on
+ * its apiRoute with a permissive 204 and an unauthenticated request with 401, both before
+ * McpApiHandler runs, so neither would ever see the 403 the transport MUST give a present,
+ * disallowed Origin. A preflight from an allowed or absent Origin gets this server's own CORS
+ * policy. Every other request continues to the provider.
+ */
+function guardMcpOrigin(request: Request, env: Env): Response | null {
+  if (!isMcpPath(new URL(request.url).pathname)) return null;
+
+  const corsMiddleware = new CORSMiddleware(env.ALLOWED_ORIGINS);
+  const origin = request.headers.get('Origin');
+  if (!corsMiddleware.isOriginValid(origin)) {
+    return corsMiddleware.handleInvalidOrigin();
+  }
+  if (request.method === 'OPTIONS') {
+    return corsMiddleware.handlePreflight(origin, request.headers.get('Access-Control-Request-Headers'));
+  }
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const guarded = guardMcpOrigin(request, env);
+    if (guarded) return withCacheDefaults(request, guarded);
+
     const provider = providerFor(new URL(request.url).origin);
     return withCacheDefaults(request, await provider.fetch(request, env, ctx));
   },
